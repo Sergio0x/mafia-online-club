@@ -1,0 +1,13 @@
+{
+  "name": "mafia-online",
+  "version": "1.0.0",
+  "description": "Онлайн-комната для игры в Мафию с друзьями по ссылке-приглашению",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
