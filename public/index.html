@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>МАФИЯ — Онлайн-стол с камерами и ведущим</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <!-- Экран входа / создания комнаты -->
+  <main id="landingShell" class="landing-shell">
+    <section id="landingView" class="landing-card">
+      <div class="brand-row">
+        <div class="brand-badge">🎭</div>
+        <div>
+          <h1 class="noir-wordmark">МАФИЯ</h1>
+          <p class="subtitle">Онлайн-стол с веб-камерами, голосом и ботом-ведущим</p>
+        </div>
+      </div>
+
+      <div id="inviteBanner" class="invite-banner hidden">
+        <span class="invite-dot"></span>
+        <span>Вас пригласили за стол <strong id="inviteCodeBadge"></strong></span>
+      </div>
+
+      <div class="form-group">
+        <label for="playerNameInput">Ваше имя за столом</label>
+        <input
+          id="playerNameInput"
+          type="text"
+          maxlength="24"
+          placeholder="Например: Серёга"
+          autocomplete="nickname"
+        />
+      </div>
+
+      <div id="createSection" class="action-block">
+        <div class="inline-setting">
+          <label for="maxPlayersSelect">Максимум игроков</label>
+          <select id="maxPlayersSelect">
+            <option value="6">6 игроков</option>
+            <option value="8">8 игроков</option>
+            <option value="10">10 игроков</option>
+            <option value="12" selected>12 игроков</option>
+            <option value="16">16 игроков</option>
+          </select>
+        </div>
+        <button id="createRoomBtn" class="btn btn-primary btn-lg">
+          👑 Создать комнату и войти со звуком
+        </button>
+      </div>
+
+      <div class="divider"><span>или войти по коду</span></div>
+
+      <div id="joinSection" class="join-row">
+        <input
+          id="roomCodeInput"
+          type="text"
+          maxlength="10"
+          placeholder="Код комнаты (например, MAF7X2)"
+        />
+        <button id="joinRoomBtn" class="btn btn-secondary">
+          Войти
+        </button>
+      </div>
+
+      <p id="landingError" class="error-text hidden"></p>
+    </section>
+  </main>
+
+  <!-- Рабочее пространство в нуарном стиле трансляции Мафии -->
+  <section id="roomView" class="discord-room hidden" data-mobile-tab="stage">
+    <header class="top-bar noir-top-bar">
+      <div class="top-bar-left">
+        <div class="room-pill">
+          Комната <strong id="roomCodeLabel">------</strong>
+        </div>
+        <span id="roomStatusBadge" class="status-badge status-open">Вход открыт</span>
+        <span id="playersCountLabel" class="count-badge">0 / 12</span>
+        <span id="connectionBadge" class="conn-badge">● Подключено</span>
+      </div>
+
+      <div class="top-bar-center">
+        <span class="noir-header-title">МАФИЯ</span>
+      </div>
+
+      <div class="top-bar-right">
+        <button id="myRolePillBtn" class="btn btn-role btn-sm hidden" type="button" title="Нажмите, чтобы скрыть или показать вашу роль">
+          🎭 Роль
+        </button>
+        <button id="botVoiceToggleBtn" class="btn btn-secondary btn-sm" type="button" title="Озвучка бота-ведущего">
+          🔊 Ведущий
+        </button>
+        <button id="copyLinkBtn" class="btn btn-primary btn-sm" type="button">
+          🔗 Пригласить
+        </button>
+      </div>
+    </header>
+
+    <!-- Плашка ведущего: фаза, текущая реплика и таймер -->
+    <div id="botBanner" class="bot-banner hidden">
+      <div class="bot-banner-left">
+        <span id="phaseBadge" class="phase-badge">Лобби</span>
+        <span id="pausedBadge" class="paused-badge hidden">⏸ ПАУЗА</span>
+        <span id="botSpeechText" class="bot-speech-text">Ожидание запуска игры хостом</span>
+      </div>
+      <div class="bot-banner-right">
+        <span id="phaseTimerLabel" class="phase-timer hidden">00:00</span>
+      </div>
+    </div>
+
+    <div class="mobile-view-tabs">
+      <button id="mobileTabStageBtn" class="mobile-tab-btn is-active" type="button">
+        🎭 Стол и камеры
+      </button>
+      <button id="mobileTabChatBtn" class="mobile-tab-btn" type="button">
+        💬 Чат и панель <span id="chatUnreadBadge" class="unread-badge hidden">0</span>
+      </button>
+    </div>
+
+    <div id="audioUnlockBanner" class="alert-banner hidden">
+      <span>Браузер приостановил воспроизведение звука.</span>
+      <button id="audioUnlockBtn" class="btn btn-primary btn-sm" type="button">🔊 Включить звук</button>
+    </div>
+
+    <div id="httpsWarningBanner" class="alert-banner alert-warn hidden">
+      <span>Для работы микрофона и камеры откройте сайт по <strong>HTTPS</strong> или на <code>localhost</code>.</span>
+    </div>
+
+    <div class="workspace-grid">
+      <!-- Левая/центральная часть: нуарная сетка камер + панель действий + док Discord -->
+      <div class="stage-column">
+        <div class="stage-viewport">
+          <div id="stageGrid" class="stage-grid" data-count="1"></div>
+
+          <!-- Постоянная анонимная карточка своей роли скраю экрана (видна только вам) -->
+          <div id="cornerRoleWidget" class="corner-role-widget hidden">
+            <span id="cornerRoleIcon" class="corner-role-icon">🎭</span>
+            <div class="corner-role-text">
+              <span class="corner-role-kicker">Ваша роль</span>
+              <strong id="cornerRoleName" class="corner-role-name">Мирный житель</strong>
+            </div>
+            <button id="cornerRoleToggleBtn" class="corner-role-eye" type="button" title="Скрыть или показать роль">👁️</button>
+          </div>
+        </div>
+
+        <!-- Контекстная панель игровых действий (речь, выставление, ночь, голосование, боты, итоги) -->
+        <div id="gameActionBar" class="game-action-bar hidden"></div>
+
+        <!-- Всплывающая панель настроек звука, динамиков и камеры -->
+        <div id="devicePopover" class="device-popover hidden">
+          <div class="popover-header">
+            <span>⚙️ Настройки звука и камеры</span>
+            <button id="closeDevicePopoverBtn" class="icon-close-btn" title="Закрыть">✕</button>
+          </div>
+
+          <div class="settings-tabs">
+            <button class="settings-tab is-active" data-tab="mic">🎙️ Микрофон</button>
+            <button class="settings-tab" data-tab="speaker">🔊 Динамики</button>
+            <button class="settings-tab" data-tab="cam">📹 Камера</button>
+          </div>
+
+          <div class="popover-body">
+            <div class="settings-pane" data-pane="mic">
+              <div class="form-group compact">
+                <div class="label-row">
+                  <label for="micDeviceSelect">Устройство ввода (микрофон)</label>
+                  <button id="refreshDevicesBtn" class="mini-btn" type="button" title="Обновить список устройств">↻</button>
+                </div>
+                <select id="micDeviceSelect"></select>
+              </div>
+
+              <div class="mic-meter-wrap">
+                <div class="label-row">
+                  <span class="mic-meter-label">Проверка микрофона</span>
+                  <button id="micLoopbackBtn" class="mini-btn" type="button">🎙️ Послушать себя</button>
+                </div>
+                <div class="mic-meter-track">
+                  <div id="micMeterFill" class="mic-meter-fill"></div>
+                </div>
+              </div>
+
+              <div class="toggle-list">
+                <label class="toggle-item">
+                  <span>Эхоподавление</span>
+                  <input id="echoCancelToggle" type="checkbox" checked />
+                </label>
+                <label class="toggle-item">
+                  <span>Шумоподавление</span>
+                  <input id="noiseSuppressToggle" type="checkbox" checked />
+                </label>
+                <label class="toggle-item">
+                  <span>Автоусиление голоса</span>
+                  <input id="autoGainToggle" type="checkbox" checked />
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-pane hidden" data-pane="speaker">
+              <div class="form-group compact">
+                <div class="label-row">
+                  <label for="speakerDeviceSelect">Устройство вывода (динамики / наушники)</label>
+                  <button id="refreshSpeakersBtn" class="mini-btn" type="button" title="Обновить список устройств">↻</button>
+                </div>
+                <select id="speakerDeviceSelect"></select>
+                <p id="speakerSupportHint" class="settings-hint hidden"></p>
+              </div>
+
+              <div class="form-group compact">
+                <div class="label-row">
+                  <label for="masterVolumeRange">Громкость голосов</label>
+                  <span id="masterVolumeValue" class="value-pill">100%</span>
+                </div>
+                <input id="masterVolumeRange" type="range" min="0" max="100" value="100" class="range-input" />
+              </div>
+
+              <div class="settings-actions-row">
+                <button id="testSpeakerBtn" class="btn btn-secondary btn-sm" type="button">
+                  🔊 Проверить динамики
+                </button>
+              </div>
+            </div>
+
+            <div class="settings-pane hidden" data-pane="cam">
+              <div class="form-group compact">
+                <div class="label-row">
+                  <label for="camDeviceSelect">Устройство видео (камера)</label>
+                  <button id="refreshCamsBtn" class="mini-btn" type="button" title="Обновить список устройств">↻</button>
+                </div>
+                <select id="camDeviceSelect"></select>
+              </div>
+
+              <div class="settings-two-col">
+                <div class="form-group compact">
+                  <label for="videoQualitySelect">Разрешение</label>
+                  <select id="videoQualitySelect">
+                    <option value="360">360p (быстро)</option>
+                    <option value="480" selected>480p (стандарт)</option>
+                    <option value="720">720p HD</option>
+                  </select>
+                </div>
+                <div class="form-group compact">
+                  <label for="videoFpsSelect">Кадры (FPS)</label>
+                  <select id="videoFpsSelect">
+                    <option value="15">15 FPS</option>
+                    <option value="24" selected>24 FPS</option>
+                    <option value="30">30 FPS</option>
+                  </select>
+                </div>
+              </div>
+
+              <label class="toggle-item">
+                <span>Отзеркаливать мою камеру</span>
+                <input id="mirrorSelfToggle" type="checkbox" checked />
+              </label>
+
+              <div class="cam-preview-box">
+                <video id="camPreviewVideo" autoplay playsinline muted></video>
+                <span id="camPreviewPlaceholder" class="cam-preview-placeholder">Предпросмотр выключен</span>
+              </div>
+
+              <div class="settings-actions-row">
+                <button id="previewCamBtn" class="btn btn-secondary btn-sm" type="button">
+                  👁️ Проверить камеру
+                </button>
+              </div>
+            </div>
+
+            <div id="devicePermHint" class="perm-hint-box hidden">
+              <span>Названия устройств скрыты браузером до выдачи разрешения.</span>
+              <button id="grantMediaPermBtn" class="mini-btn" type="button">Разрешить</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Нижняя панель управления в стиле Discord -->
+        <footer class="control-dock">
+          <div class="dock-left-info">
+            <div class="dock-voice-status">
+              <span class="voice-dot"></span>
+              <span>Голосовой стол</span>
+            </div>
+            <span id="dockSubStatus" class="dock-sub-status">Ожидание игроков</span>
+          </div>
+
+          <div class="dock-buttons">
+            <div class="dock-split-btn">
+              <button id="micToggleBtn" class="dock-btn is-off" title="Включить или выключить микрофон">
+                <span class="dock-icon">🎙️</span>
+                <span class="dock-label">Микрофон</span>
+              </button>
+              <button id="micMenuBtn" class="dock-caret-btn" title="Выбрать микрофон">▾</button>
+            </div>
+
+            <div class="dock-split-btn">
+              <button id="camToggleBtn" class="dock-btn is-off" title="Включить или выключить камеру">
+                <span class="dock-icon">📷</span>
+                <span class="dock-label">Камера</span>
+              </button>
+              <button id="camMenuBtn" class="dock-caret-btn" title="Выбрать камеру">▾</button>
+            </div>
+
+            <div class="dock-split-btn">
+              <button id="deafenToggleBtn" class="dock-btn" title="Отключить или включить звук участников">
+                <span class="dock-icon">🎧</span>
+                <span class="dock-label">Звук</span>
+              </button>
+              <button id="speakerMenuBtn" class="dock-caret-btn" title="Выбрать динамики / наушники">▾</button>
+            </div>
+
+            <button id="readyToggleBtn" class="dock-btn" title="Отметить готовность к игре">
+              <span class="dock-icon">✓</span>
+              <span class="dock-label">Готов</span>
+            </button>
+
+            <button id="dockSettingsBtn" class="dock-btn" title="Настройки микрофона, динамиков и камеры">
+              <span class="dock-icon">⚙️</span>
+              <span class="dock-label">Настройки</span>
+            </button>
+
+            <button id="leaveRoomBtn" class="dock-btn is-leave" title="Выйти из комнаты">
+              <span class="dock-icon">📞</span>
+              <span class="dock-label">Выйти</span>
+            </button>
+          </div>
+        </footer>
+      </div>
+
+      <!-- Правая боковая панель: управление хоста + личные подсказки ролей + чат -->
+      <aside class="chat-sidebar">
+        <div class="invite-card">
+          <div class="invite-card-row">
+            <span class="invite-card-title">Ссылка-приглашение</span>
+            <button id="sidebarCopyBtn" class="mini-btn" type="button">Копировать</button>
+          </div>
+          <code id="inviteUrlText" class="invite-url-code"></code>
+        </div>
+
+        <!-- Панель хоста: настройки партии, боты, старт/пауза/скип -->
+        <section id="hostPanel" class="host-card hidden">
+          <div class="host-card-head">
+            <span>👑 Панель хоста</span>
+            <span class="host-tag">Управление партией</span>
+          </div>
+
+          <div id="hostLobbySetup" class="host-setup-grid">
+            <div class="host-row">
+              <label for="hostMafiaCountSelect">Мафии:</label>
+              <select id="hostMafiaCountSelect">
+                <option value="auto">Авто</option>
+                <option value="1">1 мафия</option>
+                <option value="2">2 мафии</option>
+                <option value="3">3 мафии</option>
+                <option value="4">4 мафии</option>
+              </select>
+            </div>
+
+            <div class="host-toggles-row">
+              <label class="host-check">
+                <input id="hostSheriffToggle" type="checkbox" checked />
+                <span>🕵️ Шериф</span>
+              </label>
+              <label class="host-check">
+                <input id="hostDoctorToggle" type="checkbox" checked />
+                <span>💉 Доктор</span>
+              </label>
+            </div>
+
+            <div class="host-bots-row">
+              <button id="addBotBtn" class="btn btn-secondary btn-xs" type="button">🤖 + Бот</button>
+              <button id="removeBotBtn" class="btn btn-secondary btn-xs" type="button">🤖 − Бот</button>
+              <span id="botsCountLabel" class="bots-count-label">Ботов: 0</span>
+            </div>
+
+            <p class="swap-hint">Перетягивайте карточки мышкой (или кнопкой ⇄), чтобы менять номера мест.</p>
+
+            <button id="startGameBtn" class="btn btn-primary btn-sm btn-full" type="button">
+              ▶ Начать игру в Мафию
+            </button>
+          </div>
+
+          <div id="hostActiveControls" class="host-active-controls hidden">
+            <button id="pauseGameBtn" class="btn btn-secondary btn-sm" type="button">⏸ Пауза</button>
+            <button id="skipPhaseBtn" class="btn btn-secondary btn-sm" type="button">⏭ Пропустить</button>
+            <button id="stopGameBtn" class="btn btn-danger btn-sm" type="button">🛑 Стоп</button>
+          </div>
+
+          <div id="hostBotModeRow" class="host-bot-mode-row hidden">
+            <button id="toggleBotModeBtn" class="btn btn-secondary btn-xs btn-full" type="button">
+              🤖 Боты: Авто
+            </button>
+          </div>
+
+          <div class="host-controls">
+            <button id="toggleLockBtn" class="btn btn-secondary btn-xs" type="button">
+              🔒 Закрыть вход
+            </button>
+            <label class="host-limit-label">
+              Мест:
+              <select id="hostMaxPlayersSelect">
+                <option value="6">6</option>
+                <option value="8">8</option>
+                <option value="10">10</option>
+                <option value="12">12</option>
+                <option value="16">16</option>
+                <option value="20">20</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <!-- Личная карточка роли (Шериф — проверки, Мафия — команда и тайный чат) -->
+        <section id="roleSecretCard" class="role-secret-card hidden">
+          <div class="role-secret-head">
+            <span id="roleSecretTitle">🎭 Ваша роль</span>
+            <button id="toggleRoleBlurBtn" class="mini-btn" type="button">Скрыть</button>
+          </div>
+          <div id="roleSecretBody" class="role-secret-body"></div>
+          <div id="mafiaChatWrap" class="mafia-chat-wrap hidden">
+            <div class="mafia-chat-title">🔒 Тайный чат мафии</div>
+            <div id="mafiaChatMessages" class="mafia-chat-messages"></div>
+            <form id="mafiaChatForm" class="chat-form compact">
+              <input id="mafiaChatInput" type="text" maxlength="250" placeholder="Написать мафии..." autocomplete="off" />
+              <button type="submit" class="btn btn-primary btn-xs">➤</button>
+            </form>
+          </div>
+        </section>
+
+        <section class="chat-box">
+          <div class="chat-header">
+            <h2>💬 Чат и лог ведущего</h2>
+          </div>
+          <div id="chatMessages" class="chat-messages"></div>
+          <form id="chatForm" class="chat-form">
+            <input
+              id="chatInput"
+              type="text"
+              maxlength="400"
+              placeholder="Написать в чат..."
+              autocomplete="off"
+            />
+            <button type="submit" class="btn btn-primary btn-sm">➤</button>
+          </form>
+        </section>
+      </aside>
+    </div>
+    <!-- Анонимное окно раздачи роли по центру экрана (видит только сам игрок) -->
+    <div id="roleRevealModal" class="role-reveal-backdrop hidden">
+      <div id="roleRevealCard" class="role-reveal-card">
+        <div class="role-reveal-badge">АНОНИМНО · ВИДИТЕ ТОЛЬКО ВЫ</div>
+        <div id="roleRevealEmblem" class="role-reveal-emblem">🎭</div>
+        <h2 id="roleRevealName" class="role-reveal-name">Мирный житель</h2>
+        <p id="roleRevealDesc" class="role-reveal-desc"></p>
+        <div id="roleRevealTeam" class="role-reveal-team hidden"></div>
+        <div id="roleRevealProgress" class="role-reveal-progress">Приняли роль: 0 / 0</div>
+        <div class="role-reveal-actions">
+          <button id="acceptRoleBtn" class="btn btn-primary btn-lg btn-full" type="button">
+            ✓ Принять роль
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

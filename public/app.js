@@ -1,0 +1,4208 @@
+const SESSION_KEY = 'mafia_online_session_v1';
+const PREFS_KEY = 'mafia_online_media_prefs_v1';
+
+const DEFAULT_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+const QUALITY_MAP = {
+  360: { width: 640, height: 360 },
+  480: { width: 854, height: 480 },
+  720: { width: 1280, height: 720 },
+};
+
+const PHASE_LABELS = {
+  LOBBY: 'Лобби',
+  ROLE_REVEAL: 'Раздача ролей',
+  ROLE_REVEAL_DONE: 'Роли розданы',
+  DAY_SPEECH: 'Дневной круг',
+  DAY_NOMINATE_PROMPT: 'Выставление',
+  NOMINATIONS_ANNOUNCE: 'Выставленные игроки',
+  DEFENSE_SPEECH: 'Оправдательная речь',
+  VOTING_ANNOUNCE: 'Порядок голосования',
+  VOTING_CANDIDATE: 'Голосование',
+  VOTING_RESULTS: 'Итоги голосования',
+  LAST_WORD: 'Прощальная речь',
+  NIGHT_TRANSITION: 'Ночь',
+  NIGHT_MAFIA: 'Ночь · Мафия',
+  NIGHT_SHERIFF: 'Ночь · Шериф',
+  NIGHT_DOCTOR: 'Ночь · Доктор',
+  NIGHT_END_PAUSE: 'Рассвет',
+  MORNING_RESULT: 'Утро',
+  GAME_OVER: 'Игра окончена',
+};
+
+const ROLE_DESCRIPTIONS = {
+  mafia: 'Ночью договаривайтесь с командой и выбирайте жертву. Днём притворяйтесь мирным.',
+  don: 'Вы глава мафии. Ночью выбирайте цель вместе с командой и можете окончательно утвердить выстрел.',
+  sheriff: 'Каждую ночь проверяйте одного игрока, чтобы узнать, является ли он мафией.',
+  doctor: 'Каждую ночь лечите одного игрока (нельзя лечить одного и того же две ночи подряд).',
+  civilian: 'Слушайте речи, выявляйте мафию и голосуйте днём за подозрительных игроков.',
+};
+
+const ROLE_ICONS = {
+  mafia: '🔫',
+  don: '🎩',
+  sheriff: '🕵️',
+  doctor: '💉',
+  civilian: '🕊️',
+};
+
+function loadMediaPrefs() {
+  const defaults = {
+    selectedMicId: '',
+    selectedSpeakerId: '',
+    selectedCamId: '',
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    masterVolume: 100,
+    videoQuality: '480',
+    videoFps: '24',
+    mirrorSelf: true,
+    botVoiceEnabled: true,
+  };
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    return raw ? { ...defaults, ...JSON.parse(raw) } : defaults;
+  } catch {
+    return defaults;
+  }
+}
+
+const initialPrefs = loadMediaPrefs();
+
+const state = {
+  code: null,
+  playerId: null,
+  token: null,
+  room: null,
+  roomVersion: 0,
+  ws: null,
+  wsPingTimer: null,
+  wsReconnectTimer: null,
+  lastWsActivity: 0,
+  eventSource: null,
+  syncPollTimer: null,
+  iceServers: DEFAULT_ICE_SERVERS,
+  isInviteMode: false,
+  activeSettingsTab: 'mic',
+  mobileTab: 'stage',
+  lastSeenMsgCount: 0,
+  unreadChatCount: 0,
+  pinnedPlayerId: null,
+  meshWatchdogTimer: null,
+  relayDemandCount: 0,
+  lastRelaySubKey: '',
+  botVoiceEnabled: initialPrefs.botVoiceEnabled !== false,
+  roleBlurred: false,
+  lastSpokenSpeechId: 0,
+  phaseClockOffsetMs: 0,
+  phaseTimerInterval: null,
+  swapSourceId: null,
+  dragSourceId: null,
+  lastActionBarSig: '',
+  lastMafiaMsgCount: -1,
+};
+
+const media = {
+  micOn: false,
+  camOn: false,
+  deafened: false,
+  userWantedCam: false,
+  forcedMuted: false,
+  forcedCamHidden: false,
+  prevSpeakerId: null,
+  prevNightMode: false,
+  selectedMicId: initialPrefs.selectedMicId,
+  selectedSpeakerId: initialPrefs.selectedSpeakerId,
+  selectedCamId: initialPrefs.selectedCamId,
+  echoCancellation: initialPrefs.echoCancellation,
+  noiseSuppression: initialPrefs.noiseSuppression,
+  autoGainControl: initialPrefs.autoGainControl,
+  masterVolume: Number(initialPrefs.masterVolume) || 100,
+  videoQuality: String(initialPrefs.videoQuality || '480'),
+  videoFps: String(initialPrefs.videoFps || '24'),
+  mirrorSelf: initialPrefs.mirrorSelf !== false,
+  audioTrack: null,
+  videoTrack: null,
+  localVideoStream: null,
+  previewTrack: null,
+  previewStream: null,
+  loopbackActive: false,
+  loopbackAudioEl: null,
+  loopbackTrackOwned: false,
+  audioCtx: null,
+  localAnalyser: null,
+  vadTimer: null,
+};
+
+/** @type {Map<string, object>} */
+const peers = new Map();
+/** @type {Map<string, object>} */
+const cardsById = new Map();
+/** @type {Map<string, number>} */
+const peerDisconnectTimers = new Map();
+
+const els = {
+  landingShell: document.getElementById('landingShell'),
+  landingView: document.getElementById('landingView'),
+  roomView: document.getElementById('roomView'),
+  inviteBanner: document.getElementById('inviteBanner'),
+  inviteCodeBadge: document.getElementById('inviteCodeBadge'),
+  playerNameInput: document.getElementById('playerNameInput'),
+  maxPlayersSelect: document.getElementById('maxPlayersSelect'),
+  createRoomBtn: document.getElementById('createRoomBtn'),
+  roomCodeInput: document.getElementById('roomCodeInput'),
+  joinRoomBtn: document.getElementById('joinRoomBtn'),
+  landingError: document.getElementById('landingError'),
+
+  roomCodeLabel: document.getElementById('roomCodeLabel'),
+  roomStatusBadge: document.getElementById('roomStatusBadge'),
+  playersCountLabel: document.getElementById('playersCountLabel'),
+  connectionBadge: document.getElementById('connectionBadge'),
+  myRolePillBtn: document.getElementById('myRolePillBtn'),
+  botVoiceToggleBtn: document.getElementById('botVoiceToggleBtn'),
+  copyLinkBtn: document.getElementById('copyLinkBtn'),
+  sidebarCopyBtn: document.getElementById('sidebarCopyBtn'),
+  inviteUrlText: document.getElementById('inviteUrlText'),
+  audioUnlockBanner: document.getElementById('audioUnlockBanner'),
+  audioUnlockBtn: document.getElementById('audioUnlockBtn'),
+  httpsWarningBanner: document.getElementById('httpsWarningBanner'),
+
+  botBanner: document.getElementById('botBanner'),
+  phaseBadge: document.getElementById('phaseBadge'),
+  pausedBadge: document.getElementById('pausedBadge'),
+  botSpeechText: document.getElementById('botSpeechText'),
+  phaseTimerLabel: document.getElementById('phaseTimerLabel'),
+  gameActionBar: document.getElementById('gameActionBar'),
+
+  stageGrid: document.getElementById('stageGrid'),
+  cornerRoleWidget: document.getElementById('cornerRoleWidget'),
+  cornerRoleIcon: document.getElementById('cornerRoleIcon'),
+  cornerRoleName: document.getElementById('cornerRoleName'),
+  cornerRoleToggleBtn: document.getElementById('cornerRoleToggleBtn'),
+  roleRevealModal: document.getElementById('roleRevealModal'),
+  roleRevealCard: document.getElementById('roleRevealCard'),
+  roleRevealEmblem: document.getElementById('roleRevealEmblem'),
+  roleRevealName: document.getElementById('roleRevealName'),
+  roleRevealDesc: document.getElementById('roleRevealDesc'),
+  roleRevealTeam: document.getElementById('roleRevealTeam'),
+  roleRevealProgress: document.getElementById('roleRevealProgress'),
+  acceptRoleBtn: document.getElementById('acceptRoleBtn'),
+  mobileTabStageBtn: document.getElementById('mobileTabStageBtn'),
+  mobileTabChatBtn: document.getElementById('mobileTabChatBtn'),
+  chatUnreadBadge: document.getElementById('chatUnreadBadge'),
+  dockSubStatus: document.getElementById('dockSubStatus'),
+  micToggleBtn: document.getElementById('micToggleBtn'),
+  micMenuBtn: document.getElementById('micMenuBtn'),
+  camToggleBtn: document.getElementById('camToggleBtn'),
+  camMenuBtn: document.getElementById('camMenuBtn'),
+  deafenToggleBtn: document.getElementById('deafenToggleBtn'),
+  speakerMenuBtn: document.getElementById('speakerMenuBtn'),
+  readyToggleBtn: document.getElementById('readyToggleBtn'),
+  dockSettingsBtn: document.getElementById('dockSettingsBtn'),
+  leaveRoomBtn: document.getElementById('leaveRoomBtn'),
+
+  devicePopover: document.getElementById('devicePopover'),
+  closeDevicePopoverBtn: document.getElementById('closeDevicePopoverBtn'),
+  settingsTabs: Array.from(document.querySelectorAll('.settings-tab')),
+  settingsPanes: Array.from(document.querySelectorAll('.settings-pane')),
+
+  micDeviceSelect: document.getElementById('micDeviceSelect'),
+  refreshDevicesBtn: document.getElementById('refreshDevicesBtn'),
+  micMeterFill: document.getElementById('micMeterFill'),
+  micLoopbackBtn: document.getElementById('micLoopbackBtn'),
+  echoCancelToggle: document.getElementById('echoCancelToggle'),
+  noiseSuppressToggle: document.getElementById('noiseSuppressToggle'),
+  autoGainToggle: document.getElementById('autoGainToggle'),
+
+  speakerDeviceSelect: document.getElementById('speakerDeviceSelect'),
+  refreshSpeakersBtn: document.getElementById('refreshSpeakersBtn'),
+  speakerSupportHint: document.getElementById('speakerSupportHint'),
+  masterVolumeRange: document.getElementById('masterVolumeRange'),
+  masterVolumeValue: document.getElementById('masterVolumeValue'),
+  testSpeakerBtn: document.getElementById('testSpeakerBtn'),
+
+  camDeviceSelect: document.getElementById('camDeviceSelect'),
+  refreshCamsBtn: document.getElementById('refreshCamsBtn'),
+  videoQualitySelect: document.getElementById('videoQualitySelect'),
+  videoFpsSelect: document.getElementById('videoFpsSelect'),
+  mirrorSelfToggle: document.getElementById('mirrorSelfToggle'),
+  camPreviewVideo: document.getElementById('camPreviewVideo'),
+  camPreviewPlaceholder: document.getElementById('camPreviewPlaceholder'),
+  previewCamBtn: document.getElementById('previewCamBtn'),
+
+  devicePermHint: document.getElementById('devicePermHint'),
+  grantMediaPermBtn: document.getElementById('grantMediaPermBtn'),
+
+  hostPanel: document.getElementById('hostPanel'),
+  hostLobbySetup: document.getElementById('hostLobbySetup'),
+  hostMafiaCountSelect: document.getElementById('hostMafiaCountSelect'),
+  hostSheriffToggle: document.getElementById('hostSheriffToggle'),
+  hostDoctorToggle: document.getElementById('hostDoctorToggle'),
+  addBotBtn: document.getElementById('addBotBtn'),
+  removeBotBtn: document.getElementById('removeBotBtn'),
+  botsCountLabel: document.getElementById('botsCountLabel'),
+  startGameBtn: document.getElementById('startGameBtn'),
+  hostActiveControls: document.getElementById('hostActiveControls'),
+  pauseGameBtn: document.getElementById('pauseGameBtn'),
+  skipPhaseBtn: document.getElementById('skipPhaseBtn'),
+  stopGameBtn: document.getElementById('stopGameBtn'),
+  hostBotModeRow: document.getElementById('hostBotModeRow'),
+  toggleBotModeBtn: document.getElementById('toggleBotModeBtn'),
+  toggleLockBtn: document.getElementById('toggleLockBtn'),
+  hostMaxPlayersSelect: document.getElementById('hostMaxPlayersSelect'),
+
+  roleSecretCard: document.getElementById('roleSecretCard'),
+  roleSecretTitle: document.getElementById('roleSecretTitle'),
+  toggleRoleBlurBtn: document.getElementById('toggleRoleBlurBtn'),
+  roleSecretBody: document.getElementById('roleSecretBody'),
+  mafiaChatWrap: document.getElementById('mafiaChatWrap'),
+  mafiaChatMessages: document.getElementById('mafiaChatMessages'),
+  mafiaChatForm: document.getElementById('mafiaChatForm'),
+  mafiaChatInput: document.getElementById('mafiaChatInput'),
+
+  chatMessages: document.getElementById('chatMessages'),
+  chatForm: document.getElementById('chatForm'),
+  chatInput: document.getElementById('chatInput'),
+  toast: document.getElementById('toast'),
+};
+
+function saveMediaPrefs() {
+  try {
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        selectedMicId: media.selectedMicId,
+        selectedSpeakerId: media.selectedSpeakerId,
+        selectedCamId: media.selectedCamId,
+        echoCancellation: media.echoCancellation,
+        noiseSuppression: media.noiseSuppression,
+        autoGainControl: media.autoGainControl,
+        masterVolume: media.masterVolume,
+        videoQuality: media.videoQuality,
+        videoFps: media.videoFps,
+        mirrorSelf: media.mirrorSelf,
+        botVoiceEnabled: state.botVoiceEnabled,
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function updateBotVoiceButtonUI() {
+  if (!els.botVoiceToggleBtn) return;
+  els.botVoiceToggleBtn.textContent = state.botVoiceEnabled ? '🔊 Ведущий' : '🔇 Ведущий';
+  els.botVoiceToggleBtn.classList.toggle('btn-secondary', state.botVoiceEnabled);
+  els.botVoiceToggleBtn.classList.toggle('btn-danger', !state.botVoiceEnabled);
+}
+
+function applyPrefsToSettingsUI() {
+  els.echoCancelToggle.checked = media.echoCancellation;
+  els.noiseSuppressToggle.checked = media.noiseSuppression;
+  els.autoGainToggle.checked = media.autoGainControl;
+  els.masterVolumeRange.value = String(media.masterVolume);
+  els.masterVolumeValue.textContent = `${media.masterVolume}%`;
+  els.videoQualitySelect.value = media.videoQuality;
+  els.videoFpsSelect.value = media.videoFps;
+  els.mirrorSelfToggle.checked = media.mirrorSelf;
+  updateBotVoiceButtonUI();
+}
+
+function showToast(text) {
+  els.toast.textContent = text;
+  els.toast.classList.remove('hidden');
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => {
+    els.toast.classList.add('hidden');
+  }, 2800);
+}
+
+function showLandingError(msg) {
+  if (!msg) {
+    els.landingError.classList.add('hidden');
+    els.landingError.textContent = '';
+    return;
+  }
+  els.landingError.textContent = msg;
+  els.landingError.classList.remove('hidden');
+}
+
+function saveSession() {
+  if (!state.code || !state.playerId || !state.token) {
+    sessionStorage.removeItem(SESSION_KEY);
+    return;
+  }
+  sessionStorage.setItem(
+    SESSION_KEY,
+    JSON.stringify({
+      code: state.code,
+      playerId: state.playerId,
+      token: state.token,
+    })
+  );
+}
+
+function loadSession() {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function getInviteUrl(code) {
+  const base = state.room?.publicUrl || window.location.origin;
+  return `${base}/?room=${encodeURIComponent(code)}`;
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Ошибка сервера (${res.status})`);
+  }
+  return data;
+}
+
+async function loadIceConfig() {
+  try {
+    const data = await api('/api/ice-config');
+    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+      state.iceServers = data.iceServers;
+    }
+  } catch {
+    state.iceServers = DEFAULT_ICE_SERVERS;
+  }
+}
+
+function isSecureForMedia() {
+  return (
+    window.isSecureContext ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1'
+  );
+}
+
+function supportsSinkId() {
+  return typeof HTMLMediaElement !== 'undefined' && typeof HTMLMediaElement.prototype.setSinkId === 'function';
+}
+
+async function applySpeakerSinkToElement(audioEl) {
+  if (!audioEl || !supportsSinkId()) return;
+  const sinkId = media.selectedSpeakerId || 'default';
+  try {
+    await audioEl.setSinkId(sinkId);
+  } catch {
+    if (sinkId !== 'default') {
+      media.selectedSpeakerId = '';
+      saveMediaPrefs();
+      try { await audioEl.setSinkId('default'); } catch {}
+    }
+  }
+}
+
+function getCurrentMediaPolicy() {
+  return state.room?.game?.mediaPolicy || null;
+}
+
+function isRemoteAudioAllowed(peerId) {
+  if (media.deafened) return false;
+  const policy = getCurrentMediaPolicy();
+  if (policy && Array.isArray(policy.forcedMutedIds) && policy.forcedMutedIds.includes(peerId)) {
+    return false;
+  }
+  return true;
+}
+
+function isRemoteVideoAllowed(peerId) {
+  const policy = getCurrentMediaPolicy();
+  if (policy && Array.isArray(policy.forcedCamHiddenIds) && policy.forcedCamHiddenIds.includes(peerId)) {
+    return false;
+  }
+  return true;
+}
+
+async function applySpeakerSettingsToAll() {
+  const masterFactor = media.masterVolume / 100;
+  const tasks = [];
+  for (const peer of peers.values()) {
+    const allowed = isRemoteAudioAllowed(peer.id);
+    if (peer.audioEl) {
+      peer.audioEl.volume = Math.max(0, Math.min(1, peer.volume * masterFactor));
+      peer.audioEl.muted = !allowed;
+      tasks.push(applySpeakerSinkToElement(peer.audioEl));
+    }
+    if (peer.relayGain) {
+      peer.relayGain.gain.value = allowed ? Math.max(0, Math.min(1, peer.volume * masterFactor)) : 0;
+    }
+  }
+  if (media.loopbackAudioEl) {
+    media.loopbackAudioEl.volume = Math.max(0, Math.min(1, masterFactor));
+    tasks.push(applySpeakerSinkToElement(media.loopbackAudioEl));
+  }
+  if (botAudioEl) {
+    botAudioEl.volume = Math.max(0.1, Math.min(1, masterFactor));
+    botAudioEl.muted = media.deafened || !state.botVoiceEnabled;
+    tasks.push(applySpeakerSinkToElement(botAudioEl));
+  }
+  await Promise.all(tasks);
+}
+
+function ensureAudioContext() {
+  if (!media.audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      media.audioCtx = new Ctx();
+    }
+  }
+  if (media.audioCtx && media.audioCtx.state === 'suspended') {
+    media.audioCtx.resume().catch(() => {});
+  }
+  return media.audioCtx;
+}
+
+function unlockAllRemoteAudio() {
+  ensureAudioContext();
+  let anyBlocked = false;
+  for (const peer of peers.values()) {
+    if (peer.audioEl && peer.audioEl.srcObject) {
+      peer.audioEl.muted = !isRemoteAudioAllowed(peer.id);
+      peer.audioEl.play().catch(() => {
+        anyBlocked = true;
+      });
+    }
+  }
+  if (!anyBlocked) {
+    els.audioUnlockBanner.classList.add('hidden');
+  }
+}
+
+function setupAnalyserForTrack(track) {
+  const ctx = ensureAudioContext();
+  if (!ctx || !track) return null;
+  try {
+    const stream = new MediaStream([track]);
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.55;
+    source.connect(analyser);
+    return { source, analyser, bins: new Uint8Array(analyser.frequencyBinCount) };
+  } catch {
+    return null;
+  }
+}
+
+function computeLevel(analyserObj) {
+  if (!analyserObj) return 0;
+  analyserObj.analyser.getByteFrequencyData(analyserObj.bins);
+  let sum = 0;
+  const len = analyserObj.bins.length;
+  for (let i = 0; i < len; i++) sum += analyserObj.bins[i];
+  return sum / (len * 255);
+}
+
+function startVadLoop() {
+  if (media.vadTimer) return;
+  media.vadTimer = setInterval(() => {
+    if (!state.room) return;
+
+    let localLevel = 0;
+    if (media.audioTrack && media.audioTrack.readyState === 'live' && media.localAnalyser) {
+      if (media.micOn || media.loopbackActive) {
+        localLevel = computeLevel(media.localAnalyser);
+      }
+    }
+    const meterPct = Math.min(100, Math.round(localLevel * 320));
+    els.micMeterFill.style.width = `${meterPct}%`;
+
+    const myCard = cardsById.get(state.playerId);
+    if (myCard) {
+      myCard.root.classList.toggle('is-speaking', !media.forcedMuted && media.micOn && localLevel > 0.055);
+    }
+
+    const nowMs = Date.now();
+    const policy = getCurrentMediaPolicy();
+    for (const peer of peers.values()) {
+      const card = cardsById.get(peer.id);
+      if (!card) continue;
+      const remotePlayer = state.room.players.find((p) => p.id === peer.id);
+      const forcedMuted = Boolean(policy && policy.forcedMutedIds.includes(peer.id));
+      const micActive = Boolean(remotePlayer && remotePlayer.connected && remotePlayer.micOn && !forcedMuted);
+      const p2pLevel = peer.analyser && micActive ? computeLevel(peer.analyser) : 0;
+      const relaySpeaking = micActive && peer.relaySpeakingUntil > nowMs;
+      card.root.classList.toggle('is-speaking', (micActive && p2pLevel > 0.05) || relaySpeaking);
+    }
+  }, 75);
+}
+
+function stopVadLoop() {
+  if (media.vadTimer) {
+    clearInterval(media.vadTimer);
+    media.vadTimer = null;
+  }
+  els.micMeterFill.style.width = '0%';
+}
+
+function populateDeviceSelect(selectEl, list, selectedId, emptyLabel, fallbackPrefix) {
+  selectEl.innerHTML = '';
+  if (list.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = emptyLabel;
+    selectEl.appendChild(opt);
+    return '';
+  }
+
+  let hasMissingLabels = false;
+  list.forEach((d, idx) => {
+    if (!d.label) hasMissingLabels = true;
+    const opt = document.createElement('option');
+    opt.value = d.deviceId;
+    opt.textContent = d.label || `${fallbackPrefix} ${idx + 1}`;
+    selectEl.appendChild(opt);
+  });
+
+  if (selectedId && list.some((d) => d.deviceId === selectedId)) {
+    selectEl.value = selectedId;
+    return selectedId;
+  }
+  const firstId = list[0].deviceId;
+  selectEl.value = firstId;
+  return firstId;
+}
+
+async function refreshDeviceLists() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const mics = devices.filter((d) => d.kind === 'audioinput');
+    const speakers = devices.filter((d) => d.kind === 'audiooutput');
+    const cams = devices.filter((d) => d.kind === 'videoinput');
+
+    media.selectedMicId = populateDeviceSelect(
+      els.micDeviceSelect,
+      mics,
+      media.selectedMicId,
+      'Микрофон не найден',
+      'Микрофон'
+    );
+    media.selectedCamId = populateDeviceSelect(
+      els.camDeviceSelect,
+      cams,
+      media.selectedCamId,
+      'Камера не найдена',
+      'Камера'
+    );
+
+    if (supportsSinkId()) {
+      media.selectedSpeakerId = populateDeviceSelect(
+        els.speakerDeviceSelect,
+        speakers,
+        media.selectedSpeakerId,
+        'Динамики по умолчанию',
+        'Динамики / Наушники'
+      );
+      els.speakerDeviceSelect.disabled = false;
+      els.speakerSupportHint.classList.add('hidden');
+      els.speakerSupportHint.textContent = '';
+    } else {
+      els.speakerDeviceSelect.innerHTML = '<option value="">Системный вывод по умолчанию</option>';
+      els.speakerDeviceSelect.disabled = true;
+      els.speakerSupportHint.textContent =
+        'Выбор конкретного устройства вывода поддерживается в Chrome, Edge и Opera; в этом браузере используется системное устройство.';
+      els.speakerSupportHint.classList.remove('hidden');
+    }
+
+    const anyHiddenLabel = devices.some(
+      (d) => (d.kind === 'audioinput' || d.kind === 'videoinput') && !d.label
+    );
+    els.devicePermHint.classList.toggle('hidden', !anyHiddenLabel);
+    saveMediaPrefs();
+  } catch {
+    // ignore enumeration error
+  }
+}
+
+async function syncMediaStateToServer() {
+  if (!state.code || !state.playerId || !state.token) return;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(state.code)}/media`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: state.playerId,
+        token: state.token,
+        micOn: media.micOn,
+        camOn: media.camOn,
+      }),
+    });
+  } catch {
+    // ignore transient network error
+  }
+}
+
+function updateDockControls() {
+  const effectiveMicOn = media.micOn && !media.forcedMuted;
+  const effectiveCamOn = media.camOn && !media.forcedCamHidden;
+
+  els.micToggleBtn.disabled = media.forcedMuted;
+  els.micToggleBtn.classList.toggle('is-active', effectiveMicOn);
+  els.micToggleBtn.classList.toggle('is-off', !effectiveMicOn);
+  els.micToggleBtn.querySelector('.dock-icon').textContent = effectiveMicOn ? '🎙️' : '🔇';
+  els.micToggleBtn.querySelector('.dock-label').textContent = media.forcedMuted
+    ? 'Заглушён'
+    : effectiveMicOn
+      ? 'Микрофон'
+      : 'Выкл. мик';
+
+  els.camToggleBtn.disabled = media.forcedCamHidden;
+  els.camToggleBtn.classList.toggle('is-active', effectiveCamOn);
+  els.camToggleBtn.classList.toggle('is-off', !effectiveCamOn);
+  els.camToggleBtn.querySelector('.dock-icon').textContent = effectiveCamOn ? '📹' : '📷';
+  els.camToggleBtn.querySelector('.dock-label').textContent = media.forcedCamHidden
+    ? 'Скрыта'
+    : effectiveCamOn
+      ? 'Камера вкл'
+      : 'Камера';
+
+  els.deafenToggleBtn.classList.toggle('is-off', media.deafened);
+  els.deafenToggleBtn.querySelector('.dock-icon').textContent = media.deafened ? '🔕' : '🎧';
+  els.deafenToggleBtn.querySelector('.dock-label').textContent = media.deafened ? 'Без звука' : 'Звук';
+
+  const me = state.room?.players.find((p) => p.id === state.playerId);
+  const ready = Boolean(me?.ready);
+  const gameActive = Boolean(state.room?.game?.active && state.room.game.phase !== 'GAME_OVER');
+  els.readyToggleBtn.classList.toggle('hidden', gameActive);
+  els.readyToggleBtn.classList.toggle('is-ready', ready);
+  els.readyToggleBtn.querySelector('.dock-label').textContent = ready ? 'Готов ✓' : 'Готов';
+
+  const connectedPeers = Array.from(peers.values()).filter((p) => p.rtcState === 'connected').length;
+  if (peers.size === 0) {
+    els.dockSubStatus.textContent = gameActive ? 'Режим игры с ведущим' : 'Ожидание друзей за столом';
+  } else {
+    els.dockSubStatus.textContent = `Связь P2P: ${connectedPeers}/${peers.size}`;
+  }
+
+  const myCard = cardsById.get(state.playerId);
+  if (myCard) {
+    if (effectiveCamOn && media.localVideoStream) {
+      if (myCard.videoEl.srcObject !== media.localVideoStream) {
+        myCard.videoEl.srcObject = media.localVideoStream;
+      }
+      myCard.videoEl.classList.toggle('is-mirrored', media.mirrorSelf);
+      myCard.root.classList.add('has-video');
+    } else {
+      myCard.videoEl.srcObject = null;
+      myCard.root.classList.remove('has-video');
+    }
+    myCard.micBadge.textContent = effectiveMicOn ? '🎙️' : '🔇';
+    myCard.micBadge.classList.toggle('is-muted', !effectiveMicOn);
+    myCard.camBadge.textContent = effectiveCamOn ? '📹' : '📷✕';
+    myCard.camBadge.classList.toggle('is-muted', !effectiveCamOn);
+  }
+
+  syncCameraPreviewUI();
+}
+
+function syncCameraPreviewUI() {
+  els.camPreviewVideo.classList.toggle('is-mirrored', media.mirrorSelf);
+  if (media.camOn && media.localVideoStream) {
+    if (els.camPreviewVideo.srcObject !== media.localVideoStream) {
+      els.camPreviewVideo.srcObject = media.localVideoStream;
+      els.camPreviewVideo.play().catch(() => {});
+    }
+    els.camPreviewPlaceholder.classList.add('hidden');
+    els.previewCamBtn.textContent = '📹 Камера включена в комнате';
+    els.previewCamBtn.disabled = true;
+  } else if (media.previewStream) {
+    if (els.camPreviewVideo.srcObject !== media.previewStream) {
+      els.camPreviewVideo.srcObject = media.previewStream;
+      els.camPreviewVideo.play().catch(() => {});
+    }
+    els.camPreviewPlaceholder.classList.add('hidden');
+    els.previewCamBtn.textContent = '✕ Остановить предпросмотр';
+    els.previewCamBtn.disabled = false;
+  } else {
+    els.camPreviewVideo.srcObject = null;
+    els.camPreviewPlaceholder.classList.remove('hidden');
+    els.previewCamBtn.textContent = '👁️ Проверить камеру';
+    els.previewCamBtn.disabled = false;
+  }
+}
+
+function isMobileDevice() {
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+}
+
+function getDynamicVideoProfile() {
+  const peerCount = Math.max(1, peers.size);
+  if (peerCount >= 8) {
+    return { maxBitrate: 220_000, maxFramerate: 15, scaleResolutionDownBy: 2.0 };
+  }
+  if (peerCount >= 5) {
+    return { maxBitrate: 320_000, maxFramerate: 20, scaleResolutionDownBy: 1.5 };
+  }
+  if (peerCount >= 3) {
+    return { maxBitrate: 550_000, maxFramerate: 24, scaleResolutionDownBy: 1.25 };
+  }
+  return { maxBitrate: 950_000, maxFramerate: Number(media.videoFps) || 24, scaleResolutionDownBy: 1.0 };
+}
+
+function preferHardwareVideoCodecs(tx) {
+  if (!tx || typeof tx.setCodecPreferences !== 'function') return;
+  if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') return;
+  try {
+    const caps = RTCRtpSender.getCapabilities('video');
+    if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
+    const h264 = [];
+    const vp8 = [];
+    const rest = [];
+    for (const c of caps.codecs) {
+      const mime = String(c.mimeType || '').toLowerCase();
+      if (mime === 'video/h264') h264.push(c);
+      else if (mime === 'video/vp8') vp8.push(c);
+      else rest.push(c);
+    }
+    const ordered = [...h264, ...vp8, ...rest];
+    if (ordered.length > 0) {
+      tx.setCodecPreferences(ordered);
+    }
+  } catch {
+    // ignore unsupported codec preference
+  }
+}
+
+async function applyVideoSenderParams(peer) {
+  if (!peer || !peer.pc || peer.pc.connectionState === 'closed') return;
+  const tx = peer.pc.getTransceivers().find(
+    (t) => t.receiver?.track?.kind === 'video' || t.sender?.track?.kind === 'video'
+  );
+  if (!tx || !tx.sender || typeof tx.sender.getParameters !== 'function') return;
+  try {
+    const params = tx.sender.getParameters() || {};
+    if (!Array.isArray(params.encodings) || params.encodings.length === 0) {
+      params.encodings = [{}];
+    }
+    const profile = getDynamicVideoProfile();
+    params.degradationPreference = 'maintain-framerate';
+    params.encodings[0].maxBitrate = profile.maxBitrate;
+    params.encodings[0].maxFramerate = profile.maxFramerate;
+    params.encodings[0].scaleResolutionDownBy = profile.scaleResolutionDownBy;
+    await tx.sender.setParameters(params);
+  } catch {
+    // ignore browser-specific parameter rejections
+  }
+}
+
+async function applyAllVideoSenderParams() {
+  const tasks = [];
+  for (const peer of peers.values()) {
+    tasks.push(applyVideoSenderParams(peer));
+  }
+  await Promise.all(tasks);
+}
+
+async function applyTrackToPeer(peer, kind, track) {
+  const tx = peer.pc.getTransceivers().find(
+    (t) => t.receiver?.track?.kind === kind || t.sender?.track?.kind === kind
+  );
+  if (tx) {
+    if (tx.direction !== 'sendrecv') {
+      tx.direction = 'sendrecv';
+    }
+    if (kind === 'video') {
+      preferHardwareVideoCodecs(tx);
+    }
+    try {
+      await tx.sender.replaceTrack(track);
+      if (kind === 'video' && track) {
+        await applyVideoSenderParams(peer);
+      }
+    } catch {
+      // ignore if peer closed mid-transition
+    }
+  }
+}
+
+async function applyTrackToAllPeers(kind, track) {
+  const tasks = [];
+  for (const peer of peers.values()) {
+    tasks.push(applyTrackToPeer(peer, kind, track));
+  }
+  await Promise.all(tasks);
+}
+
+async function syncLocalTracksToPeer(peer) {
+  if (media.audioTrack) {
+    await applyTrackToPeer(peer, 'audio', media.audioTrack);
+  }
+  if (media.videoTrack) {
+    await applyTrackToPeer(peer, 'video', media.videoTrack);
+  }
+}
+
+function buildAudioConstraints(deviceId = '') {
+  const audioConstraints = {
+    echoCancellation: media.echoCancellation,
+    noiseSuppression: media.noiseSuppression,
+    autoGainControl: media.autoGainControl,
+    channelCount: 1,
+  };
+  if (deviceId) {
+    audioConstraints.deviceId = { ideal: deviceId };
+  }
+  return audioConstraints;
+}
+
+function buildVideoConstraints(deviceId = '') {
+  const q = QUALITY_MAP[media.videoQuality] || QUALITY_MAP['480'];
+  const fps = Number(media.videoFps) || 24;
+  const portraitMobile = isMobileDevice() && window.innerHeight > window.innerWidth;
+  const videoConstraints = {
+    width: { ideal: portraitMobile ? q.height : q.width, max: 1280 },
+    height: { ideal: portraitMobile ? q.width : q.height, max: 1280 },
+    frameRate: { ideal: fps, max: 30 },
+  };
+  if (deviceId) {
+    videoConstraints.deviceId = { ideal: deviceId };
+  } else {
+    videoConstraints.facingMode = 'user';
+  }
+  return videoConstraints;
+}
+
+async function acquireMicTrack(deviceId = '') {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('Браузер не поддерживает доступ к микрофону.');
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: buildAudioConstraints(deviceId),
+      video: false,
+    });
+  } catch (err) {
+    if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+      throw err;
+    }
+    // Retry with plain { audio: true } in case saved deviceId or constraints were rejected
+    media.selectedMicId = '';
+    saveMediaPrefs();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  }
+  const track = stream.getAudioTracks()[0];
+  if (!track) throw new Error('Не удалось получить аудиодорожку.');
+  return track;
+}
+
+async function acquireCamTrack(deviceId = '') {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('Браузер не поддерживает камеру.');
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: buildVideoConstraints(deviceId),
+      audio: false,
+    });
+  } catch (err) {
+    if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+      throw err;
+    }
+    media.selectedCamId = '';
+    saveMediaPrefs();
+    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+  }
+  const track = stream.getVideoTracks()[0];
+  if (!track) throw new Error('Не удалось получить видео с камеры.');
+  return track;
+}
+
+async function enableMic({ silentIfDenied = false, forceNewTrack = false } = {}) {
+  if (!isSecureForMedia()) {
+    els.httpsWarningBanner.classList.remove('hidden');
+    if (!silentIfDenied) showToast('Для микрофона нужен HTTPS или localhost.');
+    return false;
+  }
+
+  ensureAudioContext();
+
+  if (media.audioTrack && media.audioTrack.readyState === 'live' && !forceNewTrack) {
+    media.audioTrack.enabled = true;
+    media.micOn = true;
+    updateDockControls();
+    await syncMediaStateToServer();
+    syncRelaySenders();
+    return true;
+  }
+
+  try {
+    const newTrack = await acquireMicTrack(media.selectedMicId);
+    if (media.audioTrack) {
+      media.audioTrack.stop();
+    }
+    if (media.localAnalyser?.source) {
+      try { media.localAnalyser.source.disconnect(); } catch {}
+    }
+
+    media.audioTrack = newTrack;
+    media.audioTrack.enabled = true;
+    media.micOn = true;
+    media.localAnalyser = setupAnalyserForTrack(newTrack);
+
+    await applyTrackToAllPeers('audio', newTrack);
+    for (const peer of peers.values()) {
+      if (!peer.sentAudioOnce && peer.pc.signalingState === 'stable') {
+        peer.sentAudioOnce = true;
+        negotiatePeer(peer.id);
+      }
+    }
+    if (media.loopbackActive && media.loopbackAudioEl) {
+      media.loopbackAudioEl.srcObject = new MediaStream([newTrack]);
+      media.loopbackAudioEl.play().catch(() => {});
+    }
+    await refreshDeviceLists();
+    updateDockControls();
+    await syncMediaStateToServer();
+    syncRelaySenders();
+    return true;
+  } catch (err) {
+    media.micOn = false;
+    updateDockControls();
+    if (!silentIfDenied) {
+      showToast(`Микрофон недоступен: ${err.message || 'нет разрешения'}`);
+    } else {
+      showToast('Микрофон не подключён — вы можете слушать или включить его кнопкой 🎙️');
+    }
+    return false;
+  }
+}
+
+async function toggleMic() {
+  ensureAudioContext();
+  if (media.forcedMuted) {
+    showToast('Ведущий временно заглушил микрофон (чужая речь, ночь или выбывание).');
+    return;
+  }
+  if (media.micOn) {
+    if (media.audioTrack && !media.loopbackActive) {
+      media.audioTrack.enabled = false;
+    }
+    media.micOn = false;
+    updateDockControls();
+    await syncMediaStateToServer();
+    syncRelaySenders();
+  } else {
+    await enableMic({ silentIfDenied: false });
+  }
+}
+
+function stopCameraPreview() {
+  if (media.previewTrack) {
+    media.previewTrack.stop();
+    media.previewTrack = null;
+  }
+  media.previewStream = null;
+  syncCameraPreviewUI();
+}
+
+async function startCameraPreview() {
+  if (!isSecureForMedia()) {
+    showToast('Для камеры нужен HTTPS или localhost.');
+    return;
+  }
+  stopCameraPreview();
+  try {
+    const track = await acquireCamTrack(media.selectedCamId);
+    media.previewTrack = track;
+    media.previewStream = new MediaStream([track]);
+    await refreshDeviceLists();
+    syncCameraPreviewUI();
+  } catch (err) {
+    showToast(`Камера недоступна: ${err.message || 'нет разрешения'}`);
+  }
+}
+
+async function enableCamera({ forceNewTrack = false } = {}) {
+  if (!isSecureForMedia()) {
+    els.httpsWarningBanner.classList.remove('hidden');
+    showToast('Для камеры нужен HTTPS или localhost.');
+    return false;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast('Браузер не поддерживает камеру.');
+    return false;
+  }
+
+  stopCameraPreview();
+
+  if (media.videoTrack && media.videoTrack.readyState === 'live' && !forceNewTrack) {
+    media.camOn = true;
+    updateDockControls();
+    await syncMediaStateToServer();
+    syncRelaySenders();
+    return true;
+  }
+
+  try {
+    const newTrack = await acquireCamTrack(media.selectedCamId);
+
+    if (media.videoTrack) {
+      media.videoTrack.stop();
+    }
+
+    media.videoTrack = newTrack;
+    media.localVideoStream = new MediaStream([newTrack]);
+    media.camOn = true;
+
+    newTrack.onended = () => {
+      if (media.videoTrack === newTrack) {
+        disableCamera();
+      }
+    };
+
+    await applyTrackToAllPeers('video', newTrack);
+    await applyAllVideoSenderParams();
+    for (const peer of peers.values()) {
+      if (!peer.sentVideoOnce && peer.pc.signalingState === 'stable') {
+        peer.sentVideoOnce = true;
+        negotiatePeer(peer.id);
+      }
+    }
+    await refreshDeviceLists();
+    updateDockControls();
+    await syncMediaStateToServer();
+    syncRelaySenders();
+    return true;
+  } catch (err) {
+    media.camOn = false;
+    updateDockControls();
+    showToast(`Камера недоступна: ${err.message || 'нет разрешения'}`);
+    return false;
+  }
+}
+
+async function disableCamera({ preserveWanted = false } = {}) {
+  if (!preserveWanted) {
+    media.userWantedCam = false;
+  }
+  if (media.videoTrack) {
+    media.videoTrack.onended = null;
+    media.videoTrack.stop();
+    media.videoTrack = null;
+  }
+  media.localVideoStream = null;
+  media.camOn = false;
+  await applyTrackToAllPeers('video', null);
+  updateDockControls();
+  await syncMediaStateToServer();
+  syncRelaySenders();
+}
+
+async function toggleCamera() {
+  if (media.forcedCamHidden) {
+    showToast('Ведущий скрыл камеры (ночная фаза или выбывание).');
+    return;
+  }
+  if (media.camOn) {
+    media.userWantedCam = false;
+    await disableCamera();
+  } else {
+    const ok = await enableCamera();
+    if (ok) media.userWantedCam = true;
+  }
+}
+
+function toggleDeafen() {
+  media.deafened = !media.deafened;
+  applySpeakerSettingsToAll();
+  updateDockControls();
+  showToast(media.deafened ? 'Звук участников отключён' : 'Звук участников включён');
+}
+
+async function stopMicLoopback() {
+  if (!media.loopbackActive) return;
+  media.loopbackActive = false;
+  els.micLoopbackBtn.textContent = '🎙️ Послушать себя';
+  if (media.loopbackAudioEl) {
+    media.loopbackAudioEl.pause();
+    media.loopbackAudioEl.srcObject = null;
+    media.loopbackAudioEl.remove();
+    media.loopbackAudioEl = null;
+  }
+  if (media.loopbackTrackOwned && media.audioTrack && !media.micOn) {
+    media.audioTrack.enabled = false;
+  }
+  media.loopbackTrackOwned = false;
+}
+
+async function toggleMicLoopback() {
+  if (media.loopbackActive) {
+    await stopMicLoopback();
+    return;
+  }
+  ensureAudioContext();
+  if (!media.audioTrack || media.audioTrack.readyState !== 'live') {
+    try {
+      const track = await acquireMicTrack(media.selectedMicId);
+      media.audioTrack = track;
+      media.audioTrack.enabled = true;
+      media.localAnalyser = setupAnalyserForTrack(track);
+      media.loopbackTrackOwned = true;
+      await refreshDeviceLists();
+    } catch (err) {
+      showToast(`Микрофон недоступен: ${err.message || 'нет разрешения'}`);
+      return;
+    }
+  } else if (!media.audioTrack.enabled) {
+    media.audioTrack.enabled = true;
+    media.loopbackTrackOwned = true;
+  }
+
+  const el = document.createElement('audio');
+  el.autoplay = true;
+  el.playsInline = true;
+  el.volume = Math.max(0, Math.min(1, media.masterVolume / 100));
+  el.srcObject = new MediaStream([media.audioTrack]);
+  document.body.appendChild(el);
+  await applySpeakerSinkToElement(el);
+  el.play().catch(() => {});
+
+  media.loopbackAudioEl = el;
+  media.loopbackActive = true;
+  els.micLoopbackBtn.textContent = '⏹️ Остановить проверку';
+}
+
+async function playSpeakerTestChime() {
+  const ctx = ensureAudioContext();
+  if (!ctx) {
+    showToast('Аудиоконтекст не поддерживается.');
+    return;
+  }
+
+  const now = ctx.currentTime;
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(0.001, now);
+  gain.gain.exponentialRampToValueAtTime(0.18, now + 0.04);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+
+  const osc1 = ctx.createOscillator();
+  osc1.type = 'sine';
+  osc1.frequency.setValueAtTime(523.25, now); // C5
+  osc1.frequency.setValueAtTime(659.25, now + 0.18); // E5
+
+  osc1.connect(gain);
+
+  if (typeof ctx.createMediaStreamDestination === 'function' && supportsSinkId()) {
+    const dest = ctx.createMediaStreamDestination();
+    gain.connect(dest);
+    const testEl = document.createElement('audio');
+    testEl.autoplay = true;
+    testEl.playsInline = true;
+    testEl.volume = Math.max(0, Math.min(1, media.masterVolume / 100));
+    testEl.srcObject = dest.stream;
+    document.body.appendChild(testEl);
+    await applySpeakerSinkToElement(testEl);
+    testEl.play().catch(() => {});
+    setTimeout(() => {
+      testEl.pause();
+      testEl.srcObject = null;
+      testEl.remove();
+    }, 750);
+  } else {
+    gain.connect(ctx.destination);
+  }
+
+  osc1.start(now);
+  osc1.stop(now + 0.58);
+  showToast('Воспроизвожу проверочный сигнал');
+}
+
+function stopLocalMedia() {
+  stopMicLoopback();
+  stopCameraPreview();
+  if (media.audioTrack) {
+    media.audioTrack.stop();
+    media.audioTrack = null;
+  }
+  if (media.videoTrack) {
+    media.videoTrack.onended = null;
+    media.videoTrack.stop();
+    media.videoTrack = null;
+  }
+  if (media.localAnalyser?.source) {
+    try { media.localAnalyser.source.disconnect(); } catch {}
+  }
+  media.localAnalyser = null;
+  media.localVideoStream = null;
+  media.micOn = false;
+  media.camOn = false;
+  media.deafened = false;
+  media.userWantedCam = false;
+  media.forcedMuted = false;
+  media.forcedCamHidden = false;
+  media.prevSpeakerId = null;
+  media.prevNightMode = false;
+}
+
+// ---------- WebRTC + Automatic Server Relay Fallback ----------
+const relay = {
+  audioSource: null,
+  audioProc: null,
+  audioGain: null,
+  audioTrackRef: null,
+  mulawAccum: [],
+  mulawAccumLen: 0,
+  hangoverUntil: 0,
+  videoTimer: null,
+  videoEl: null,
+  canvas: null,
+  ctx: null,
+  videoEncoding: false,
+};
+
+function encodeMuLawSample(sample) {
+  const MULAW_MAX = 0x1fff;
+  const MULAW_BIAS = 33;
+  let pcm = Math.max(-32768, Math.min(32767, (sample * 32767) | 0));
+  let sign = (pcm >> 8) & 0x80;
+  if (sign !== 0) pcm = -pcm;
+  if (pcm > MULAW_MAX) pcm = MULAW_MAX;
+  pcm += MULAW_BIAS;
+  let exponent = 7;
+  for (let expMask = 0x4000; (pcm & expMask) === 0 && exponent > 0; exponent--, expMask >>= 1) {}
+  const mantissa = (pcm >> (exponent + 3)) & 0x0f;
+  return (~(sign | (exponent << 4) | mantissa)) & 0xff;
+}
+
+function decodeMuLawSample(uVal) {
+  uVal = (~uVal) & 0xff;
+  const sign = uVal & 0x80;
+  const exponent = (uVal >> 4) & 0x07;
+  const mantissa = uVal & 0x0f;
+  let pcm = ((mantissa << 3) + 0x84) << exponent;
+  pcm -= 0x84;
+  return (sign !== 0 ? -pcm : pcm) / 32768;
+}
+
+function downsampleTo16k(input, inRate) {
+  const outRate = 16000;
+  if (inRate === outRate) return input;
+  const ratio = inRate / outRate;
+  const outLen = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = input[idx] || 0;
+    const s1 = input[Math.min(idx + 1, input.length - 1)] || s0;
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
+function stopRelayAudioSender() {
+  if (relay.audioProc) {
+    try { relay.audioProc.disconnect(); } catch {}
+    relay.audioProc.onaudioprocess = null;
+    relay.audioProc = null;
+  }
+  if (relay.audioSource) {
+    try { relay.audioSource.disconnect(); } catch {}
+    relay.audioSource = null;
+  }
+  if (relay.audioGain) {
+    try { relay.audioGain.disconnect(); } catch {}
+    relay.audioGain = null;
+  }
+  relay.audioTrackRef = null;
+  relay.mulawAccum = [];
+  relay.mulawAccumLen = 0;
+}
+
+function startRelayAudioSender() {
+  if (!media.audioTrack || media.audioTrack.readyState !== 'live' || !media.micOn) {
+    stopRelayAudioSender();
+    return;
+  }
+  if (relay.audioProc && relay.audioTrackRef === media.audioTrack) return;
+  stopRelayAudioSender();
+
+  const ctx = ensureAudioContext();
+  if (!ctx || typeof ctx.createScriptProcessor !== 'function') return;
+
+  try {
+    const src = ctx.createMediaStreamSource(new MediaStream([media.audioTrack]));
+    const proc = ctx.createScriptProcessor(2048, 1, 1);
+    const silent = ctx.createGain();
+    silent.gain.value = 0;
+
+    proc.onaudioprocess = (ev) => {
+      if (
+        state.relayDemandCount <= 0 ||
+        !media.micOn ||
+        !state.ws ||
+        state.ws.readyState !== WebSocket.OPEN ||
+        state.ws.bufferedAmount > 64 * 1024
+      ) {
+        return;
+      }
+      const input = ev.inputBuffer.getChannelData(0);
+      let peak = 0;
+      for (let i = 0; i < input.length; i++) {
+        const a = Math.abs(input[i]);
+        if (a > peak) peak = a;
+      }
+      const now = Date.now();
+      if (peak > 0.008) {
+        relay.hangoverUntil = now + 420;
+      } else if (now > relay.hangoverUntil) {
+        relay.mulawAccum = [];
+        relay.mulawAccumLen = 0;
+        return;
+      }
+
+      const down = downsampleTo16k(input, ctx.sampleRate);
+      const uBytes = new Uint8Array(down.length);
+      for (let i = 0; i < down.length; i++) {
+        uBytes[i] = encodeMuLawSample(down[i]);
+      }
+      relay.mulawAccum.push(uBytes);
+      relay.mulawAccumLen += uBytes.length;
+
+      if (relay.mulawAccumLen >= 1024) {
+        const packet = new Uint8Array(1 + relay.mulawAccumLen);
+        packet[0] = 1; // kind=1 (audio mulaw)
+        let off = 1;
+        for (const chunk of relay.mulawAccum) {
+          packet.set(chunk, off);
+          off += chunk.length;
+        }
+        relay.mulawAccum = [];
+        relay.mulawAccumLen = 0;
+        try { state.ws.send(packet.buffer); } catch {}
+      }
+    };
+
+    src.connect(proc);
+    proc.connect(silent);
+    silent.connect(ctx.destination);
+
+    relay.audioSource = src;
+    relay.audioProc = proc;
+    relay.audioGain = silent;
+    relay.audioTrackRef = media.audioTrack;
+  } catch {
+    stopRelayAudioSender();
+  }
+}
+
+function stopRelayVideoSender() {
+  if (relay.videoTimer) {
+    clearInterval(relay.videoTimer);
+    relay.videoTimer = null;
+  }
+  if (relay.videoEl) {
+    relay.videoEl.pause();
+    relay.videoEl.srcObject = null;
+  }
+  relay.videoEncoding = false;
+}
+
+function startRelayVideoSender() {
+  if (!media.camOn || !media.localVideoStream) {
+    stopRelayVideoSender();
+    return;
+  }
+  if (!relay.videoEl) {
+    relay.videoEl = document.createElement('video');
+    relay.videoEl.muted = true;
+    relay.videoEl.playsInline = true;
+    relay.videoEl.autoplay = true;
+  }
+  if (relay.videoEl.srcObject !== media.localVideoStream) {
+    relay.videoEl.srcObject = media.localVideoStream;
+    relay.videoEl.play().catch(() => {});
+  }
+  if (!relay.canvas) {
+    relay.canvas = document.createElement('canvas');
+    relay.ctx = relay.canvas.getContext('2d', { alpha: false });
+  }
+  if (relay.videoTimer) return;
+
+  const intervalMs = peers.size >= 5 ? 165 : 115;
+  relay.videoTimer = setInterval(() => {
+    if (
+      state.relayDemandCount <= 0 ||
+      !media.camOn ||
+      !state.ws ||
+      state.ws.readyState !== WebSocket.OPEN ||
+      state.ws.bufferedAmount > 96 * 1024 ||
+      relay.videoEncoding ||
+      !relay.videoEl ||
+      relay.videoEl.readyState < 2 ||
+      relay.videoEl.videoWidth === 0
+    ) {
+      return;
+    }
+
+    const vw = relay.videoEl.videoWidth;
+    const vh = relay.videoEl.videoHeight;
+    const maxDim = peers.size >= 5 ? 240 : 300;
+    const scale = Math.min(1, maxDim / Math.max(vw, vh));
+    const tw = Math.max(80, Math.round(vw * scale));
+    const th = Math.max(60, Math.round(vh * scale));
+    if (relay.canvas.width !== tw || relay.canvas.height !== th) {
+      relay.canvas.width = tw;
+      relay.canvas.height = th;
+    }
+
+    relay.ctx.drawImage(relay.videoEl, 0, 0, tw, th);
+    relay.videoEncoding = true;
+    relay.canvas.toBlob(
+      async (blob) => {
+        try {
+          if (!blob || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+          const ab = await blob.arrayBuffer();
+          const packet = new Uint8Array(1 + ab.byteLength);
+          packet[0] = 2; // kind=2 (video jpeg)
+          packet.set(new Uint8Array(ab), 1);
+          state.ws.send(packet.buffer);
+        } catch {
+          // ignore send errors
+        } finally {
+          relay.videoEncoding = false;
+        }
+      },
+      'image/jpeg',
+      peers.size >= 5 ? 0.55 : 0.64
+    );
+  }, intervalMs);
+}
+
+function syncRelaySenders() {
+  const active = Boolean(
+    state.room &&
+      state.relayDemandCount > 0 &&
+      state.ws &&
+      state.ws.readyState === WebSocket.OPEN
+  );
+  if (active && media.micOn && !media.forcedMuted && media.audioTrack) {
+    startRelayAudioSender();
+  } else {
+    stopRelayAudioSender();
+  }
+  if (active && media.camOn && !media.forcedCamHidden && media.localVideoStream) {
+    startRelayVideoSender();
+  } else {
+    stopRelayVideoSender();
+  }
+}
+
+function updateRelaySubscriptions() {
+  if (!state.room || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  const wanted = [];
+  for (const p of state.room.players) {
+    if (p.id === state.playerId || p.isBot || !p.connected) continue;
+    const peer = peers.get(p.id);
+    if (!peer) continue;
+    const needsRelay =
+      peer.rtcState !== 'connected' &&
+      (now - peer.createdAt > 5500 || peer.rtcState === 'failed' || peer.iceRestartCount >= 1);
+    peer.relayActive = needsRelay;
+    if (needsRelay) wanted.push(p.id);
+    updatePeerCardRtcBadge(p.id, peer.rtcState, peer.iceRestartCount, peer.relayActive);
+  }
+  const key = wanted.sort().join(',');
+  if (key !== state.lastRelaySubKey) {
+    state.lastRelaySubKey = key;
+    try {
+      state.ws.send(JSON.stringify({ type: 'relay-subscribe', targetIds: wanted }));
+    } catch {}
+  }
+}
+
+function handleRelayBinaryFrame(arrayBuffer) {
+  const view = new Uint8Array(arrayBuffer);
+  if (view.length < 3) return;
+  const kind = view[0];
+  const idLen = view[1];
+  if (view.length < 2 + idLen + 1) return;
+  const fromId = new TextDecoder().decode(view.subarray(2, 2 + idLen));
+  const payload = view.subarray(2 + idLen);
+
+  const peer = peers.get(fromId);
+  if (!peer || peer.rtcState === 'connected') return;
+
+  if (kind === 1) {
+    if (!isRemoteAudioAllowed(fromId)) return;
+    // Audio µ-law 16kHz
+    const ctx = ensureAudioContext();
+    if (!ctx || ctx.state === 'suspended') {
+      els.audioUnlockBanner.classList.remove('hidden');
+      return;
+    }
+    if (!peer.relayGain) {
+      peer.relayGain = ctx.createGain();
+      const masterFactor = media.masterVolume / 100;
+      peer.relayGain.gain.value = isRemoteAudioAllowed(fromId)
+        ? Math.max(0, Math.min(1, peer.volume * masterFactor))
+        : 0;
+      peer.relayGain.connect(ctx.destination);
+      peer.relayNextTime = 0;
+    }
+
+    const buf = ctx.createBuffer(1, payload.length, 16000);
+    const ch = buf.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < payload.length; i++) {
+      const s = decodeMuLawSample(payload[i]);
+      ch[i] = s;
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+    }
+    if (peak > 0.04) {
+      peer.relaySpeakingUntil = Date.now() + 260;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(peer.relayGain);
+
+    const now = ctx.currentTime;
+    if (!peer.relayNextTime || peer.relayNextTime < now + 0.015 || peer.relayNextTime > now + 0.38) {
+      peer.relayNextTime = now + 0.045;
+    }
+    src.start(peer.relayNextTime);
+    peer.relayNextTime += buf.duration;
+  } else if (kind === 2) {
+    if (!isRemoteVideoAllowed(fromId)) return;
+    // Video JPEG frame
+    const card = cardsById.get(fromId);
+    if (!card || !card.relayImgEl) return;
+    const blob = new Blob([payload], { type: 'image/jpeg' });
+    const nextUrl = URL.createObjectURL(blob);
+    const prevUrl = card.lastRelayUrl;
+    card.lastRelayUrl = nextUrl;
+    card.hasRelayFrame = true;
+    card.relayImgEl.onload = () => {
+      if (prevUrl) URL.revokeObjectURL(prevUrl);
+    };
+    card.relayImgEl.src = nextUrl;
+    syncRemoteCardVideo(fromId);
+  }
+}
+
+async function sendSignal(toId, kind, data) {
+  if (!state.code || !state.playerId || !state.token) return;
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    try {
+      state.ws.send(JSON.stringify({ type: 'signal', toId, kind, data }));
+      return;
+    } catch {
+      // fall through to HTTP POST
+    }
+  }
+  try {
+    await api(`/api/rooms/${encodeURIComponent(state.code)}/signal`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: state.playerId,
+        token: state.token,
+        toId,
+        kind,
+        data,
+      }),
+    });
+  } catch {
+    // peer may have left
+  }
+}
+
+async function negotiatePeer(remoteId, { iceRestart = false } = {}) {
+  const peer = peers.get(remoteId);
+  if (!peer || !peer.pc || peer.pc.connectionState === 'closed') return;
+  const pc = peer.pc;
+  if (peer.makingOffer || pc.signalingState !== 'stable') return;
+  try {
+    peer.makingOffer = true;
+    await syncLocalTracksToPeer(peer);
+    if (iceRestart && typeof pc.restartIce === 'function') {
+      pc.restartIce();
+    }
+    const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+    if (pc.signalingState !== 'stable') return;
+    await pc.setLocalDescription(offer);
+    await sendSignal(remoteId, 'offer', pc.localDescription || offer);
+  } catch {
+    // Perfect Negotiation handles concurrent offers cleanly
+  } finally {
+    peer.makingOffer = false;
+  }
+}
+
+function createPeerConnection(remoteId) {
+  if (peers.has(remoteId)) return peers.get(remoteId);
+
+  const pc = new RTCPeerConnection({
+    iceServers: state.iceServers,
+    iceCandidatePoolSize: 4,
+  });
+
+  const audioEl = document.createElement('audio');
+  audioEl.autoplay = true;
+  audioEl.playsInline = true;
+  audioEl.muted = !isRemoteAudioAllowed(remoteId);
+  audioEl.volume = Math.max(0, Math.min(1, media.masterVolume / 100));
+  document.body.appendChild(audioEl);
+  applySpeakerSinkToElement(audioEl);
+
+  const peer = {
+    id: remoteId,
+    pc,
+    polite: state.playerId > remoteId,
+    makingOffer: false,
+    ignoreOffer: false,
+    isSettingRemoteAnswerPending: false,
+    pendingIce: [],
+    signalQueue: Promise.resolve(),
+    audioEl,
+    audioTrack: null,
+    videoTrack: null,
+    remoteVideoStream: null,
+    analyser: null,
+    volume: 1,
+    rtcState: 'connecting',
+    relayActive: false,
+    relayGain: null,
+    relayNextTime: 0,
+    relaySpeakingUntil: 0,
+    createdAt: Date.now(),
+    sentAudioOnce: Boolean(media.audioTrack),
+    sentVideoOnce: Boolean(media.videoTrack),
+    iceRestartCount: 0,
+    lastFramesDecoded: 0,
+    staleVideoTicks: 0,
+    politeFallbackTimer: null,
+    iceRestartTimer: null,
+  };
+
+  peers.set(remoteId, peer);
+
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      sendSignal(remoteId, 'ice', ev.candidate);
+    }
+  };
+
+  pc.onnegotiationneeded = async () => {
+    await negotiatePeer(remoteId);
+  };
+
+  pc.ontrack = (ev) => {
+    const track = ev.track;
+    try {
+      if (ev.receiver && 'playoutDelayHint' in ev.receiver) {
+        ev.receiver.playoutDelayHint = 0.06;
+      }
+    } catch {
+      // ignore unsupported receiver hint
+    }
+
+    if (track.kind === 'audio') {
+      peer.audioTrack = track;
+      peer.audioEl.srcObject = new MediaStream([track]);
+      peer.audioEl.muted = !isRemoteAudioAllowed(remoteId);
+      peer.audioEl.volume = Math.max(0, Math.min(1, peer.volume * (media.masterVolume / 100)));
+      applySpeakerSinkToElement(peer.audioEl);
+      peer.audioEl.play().catch(() => {
+        els.audioUnlockBanner.classList.remove('hidden');
+      });
+      if (peer.analyser?.source) {
+        try { peer.analyser.source.disconnect(); } catch {}
+      }
+      peer.analyser = setupAnalyserForTrack(track);
+    } else if (track.kind === 'video') {
+      peer.videoTrack = track;
+      peer.remoteVideoStream = new MediaStream([track]);
+      track.onunmute = () => syncRemoteCardVideo(remoteId);
+      syncRemoteCardVideo(remoteId);
+    }
+  };
+
+  const updateRtcBadge = () => {
+    const cs = pc.connectionState;
+    const is = pc.iceConnectionState;
+    if (cs === 'connected' || is === 'connected' || is === 'completed') {
+      peer.rtcState = 'connected';
+      peer.iceRestartCount = 0;
+      peer.relayActive = false;
+      applyVideoSenderParams(peer);
+      syncRemoteCardVideo(remoteId);
+    } else if (cs === 'failed' || is === 'failed') {
+      peer.rtcState = 'failed';
+      if (!peer.iceRestartTimer) {
+        peer.iceRestartTimer = setTimeout(() => {
+          peer.iceRestartTimer = null;
+          if (peers.get(remoteId) === peer && pc.signalingState !== 'closed') {
+            peer.iceRestartCount += 1;
+            negotiatePeer(remoteId, { iceRestart: true });
+          }
+        }, 1200);
+      }
+    } else if (cs === 'disconnected' || is === 'disconnected') {
+      peer.rtcState = 'reconnecting';
+    } else {
+      peer.rtcState = 'connecting';
+    }
+    updateRelaySubscriptions();
+    updatePeerCardRtcBadge(remoteId, peer.rtcState, peer.iceRestartCount, peer.relayActive);
+    updateDockControls();
+  };
+
+  pc.onconnectionstatechange = updateRtcBadge;
+  pc.oniceconnectionstatechange = updateRtcBadge;
+
+  if (!peer.polite) {
+    pc.addTransceiver(media.audioTrack || 'audio', { direction: 'sendrecv' });
+    const videoTx = pc.addTransceiver(media.videoTrack || 'video', { direction: 'sendrecv' });
+    preferHardwareVideoCodecs(videoTx);
+  } else {
+    peer.politeFallbackTimer = setTimeout(() => {
+      peer.politeFallbackTimer = null;
+      if (peers.get(remoteId) === peer && pc.getTransceivers().length === 0 && pc.signalingState === 'stable') {
+        pc.addTransceiver(media.audioTrack || 'audio', { direction: 'sendrecv' });
+        const videoTx = pc.addTransceiver(media.videoTrack || 'video', { direction: 'sendrecv' });
+        preferHardwareVideoCodecs(videoTx);
+      }
+    }, 2200);
+  }
+
+  applyAllVideoSenderParams();
+  return peer;
+}
+
+function closePeer(remoteId) {
+  const peer = peers.get(remoteId);
+  if (!peer) return;
+  peers.delete(remoteId);
+  if (peer.politeFallbackTimer) clearTimeout(peer.politeFallbackTimer);
+  if (peer.iceRestartTimer) clearTimeout(peer.iceRestartTimer);
+  if (peer.analyser?.source) {
+    try { peer.analyser.source.disconnect(); } catch {}
+  }
+  if (peer.relayGain) {
+    try { peer.relayGain.disconnect(); } catch {}
+    peer.relayGain = null;
+  }
+  if (peer.audioEl) {
+    peer.audioEl.pause();
+    peer.audioEl.srcObject = null;
+    peer.audioEl.remove();
+  }
+  try { peer.pc.close(); } catch {}
+  updateRelaySubscriptions();
+  updateDockControls();
+}
+
+function closeAllPeers() {
+  for (const id of Array.from(peers.keys())) {
+    closePeer(id);
+  }
+  for (const t of peerDisconnectTimers.values()) clearTimeout(t);
+  peerDisconnectTimers.clear();
+}
+
+function handleIncomingSignal(payload) {
+  const { fromId, kind, data } = payload || {};
+  if (!fromId || fromId === state.playerId) return;
+
+  const peer = createPeerConnection(fromId);
+  peer.signalQueue = peer.signalQueue
+    .then(() => processPeerSignal(peer, fromId, kind, data))
+    .catch(() => {});
+}
+
+async function processPeerSignal(peer, fromId, kind, data) {
+  if (peers.get(fromId) !== peer) return;
+  const pc = peer.pc;
+  if (pc.connectionState === 'closed') return;
+
+  if (kind === 'request-offer') {
+    await negotiatePeer(fromId, { iceRestart: Boolean(data && data.iceRestart) });
+    return;
+  }
+
+  if (kind === 'ice') {
+    if (!data) return;
+    if (!pc.remoteDescription || !pc.remoteDescription.type) {
+      peer.pendingIce.push(data);
+      return;
+    }
+    try {
+      await pc.addIceCandidate(data);
+    } catch {
+      // ignore stale candidate
+    }
+    return;
+  }
+
+  if (kind === 'offer' || kind === 'answer') {
+    const readyForOffer =
+      !peer.makingOffer &&
+      (pc.signalingState === 'stable' || peer.isSettingRemoteAnswerPending);
+    const offerCollision = kind === 'offer' && !readyForOffer;
+    peer.ignoreOffer = !peer.polite && offerCollision;
+    if (peer.ignoreOffer) return;
+
+    peer.isSettingRemoteAnswerPending = kind === 'answer';
+    try {
+      await pc.setRemoteDescription(data);
+    } finally {
+      peer.isSettingRemoteAnswerPending = false;
+    }
+
+    while (peer.pendingIce.length > 0) {
+      const cand = peer.pendingIce.shift();
+      try {
+        await pc.addIceCandidate(cand);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (kind === 'offer') {
+      const videoTx = pc.getTransceivers().find(
+        (t) => t.receiver?.track?.kind === 'video' || t.sender?.track?.kind === 'video'
+      );
+      if (videoTx) preferHardwareVideoCodecs(videoTx);
+      await syncLocalTracksToPeer(peer);
+      await pc.setLocalDescription();
+      await sendSignal(fromId, 'answer', pc.localDescription);
+      await applyVideoSenderParams(peer);
+    } else {
+      await applyVideoSenderParams(peer);
+    }
+  }
+}
+
+function startMeshWatchdog() {
+  if (state.meshWatchdogTimer) return;
+  state.meshWatchdogTimer = setInterval(async () => {
+    if (!state.room) return;
+    const now = Date.now();
+
+    for (const p of state.room.players) {
+      if (p.id === state.playerId || p.isBot || !p.connected) continue;
+      let peer = peers.get(p.id);
+      if (!peer || peer.pc.connectionState === 'closed') {
+        peer = createPeerConnection(p.id);
+        continue;
+      }
+
+      const ageMs = now - peer.createdAt;
+      if (peer.rtcState !== 'connected' && ageMs > 9000) {
+        if (peer.rtcState === 'failed' && ageMs > 20000 && peer.iceRestartCount >= 2) {
+          closePeer(p.id);
+          createPeerConnection(p.id);
+          continue;
+        }
+        peer.iceRestartCount += 1;
+        updatePeerCardRtcBadge(p.id, peer.rtcState, peer.iceRestartCount);
+        if (!peer.polite) {
+          negotiatePeer(p.id, { iceRestart: true });
+        } else {
+          sendSignal(p.id, 'request-offer', { iceRestart: true });
+        }
+        continue;
+      }
+
+      if (peer.rtcState === 'connected' && p.camOn) {
+        const videoRecv = peer.pc.getReceivers().find((r) => r.track && r.track.kind === 'video');
+        if (videoRecv && typeof videoRecv.getStats === 'function') {
+          try {
+            const stats = await videoRecv.getStats();
+            let framesDecoded = 0;
+            stats.forEach((rep) => {
+              if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
+                framesDecoded = Number(rep.framesDecoded || 0);
+              }
+            });
+            if (framesDecoded > peer.lastFramesDecoded) {
+              peer.lastFramesDecoded = framesDecoded;
+              peer.staleVideoTicks = 0;
+              syncRemoteCardVideo(p.id);
+            } else {
+              peer.staleVideoTicks += 1;
+              if (peer.staleVideoTicks === 2) {
+                syncRemoteCardVideo(p.id);
+                sendSignal(p.id, 'request-offer', { iceRestart: false });
+              }
+            }
+          } catch {
+            // ignore stats error
+          }
+        }
+      } else {
+        peer.staleVideoTicks = 0;
+      }
+    }
+    updateRelaySubscriptions();
+  }, 2500);
+}
+
+function stopMeshWatchdog() {
+  if (state.meshWatchdogTimer) {
+    clearInterval(state.meshWatchdogTimer);
+    state.meshWatchdogTimer = null;
+  }
+}
+
+function syncPeersWithRoom(room) {
+  for (const p of room.players) {
+    if (p.id === state.playerId || p.isBot) continue;
+    if (p.connected) {
+      if (peerDisconnectTimers.has(p.id)) {
+        clearTimeout(peerDisconnectTimers.get(p.id));
+        peerDisconnectTimers.delete(p.id);
+      }
+      createPeerConnection(p.id);
+    } else if (peers.has(p.id) && !peerDisconnectTimers.has(p.id)) {
+      const timer = setTimeout(() => {
+        peerDisconnectTimers.delete(p.id);
+        const current = state.room?.players.find((pl) => pl.id === p.id);
+        if (!current || !current.connected) {
+          closePeer(p.id);
+        }
+      }, 4000);
+      peerDisconnectTimers.set(p.id, timer);
+    }
+  }
+
+  for (const existingId of Array.from(peers.keys())) {
+    const stillInRoom = room.players.some((p) => p.id === existingId && !p.isBot);
+    if (!stillInRoom) {
+      closePeer(existingId);
+    }
+  }
+  updateRelaySubscriptions();
+  applyAllVideoSenderParams();
+}
+
+function syncRemoteCardVideo(playerId) {
+  const card = cardsById.get(playerId);
+  const peer = peers.get(playerId);
+  const player = state.room?.players.find((p) => p.id === playerId);
+  if (!card || !player) return;
+
+  if (player.isBot || !isRemoteVideoAllowed(playerId)) {
+    card.root.classList.remove('has-video', 'has-relay-video');
+    return;
+  }
+
+  if (peer && peer.remoteVideoStream && card.videoEl.srcObject !== peer.remoteVideoStream) {
+    card.videoEl.srcObject = peer.remoteVideoStream;
+    card.videoEl.play().catch(() => {});
+  }
+  const hasP2PVideo = Boolean(player.camOn && peer && peer.rtcState === 'connected' && peer.remoteVideoStream);
+  const hasRelayVideo = Boolean(player.camOn && !hasP2PVideo && card.hasRelayFrame);
+  const showAnyP2P = Boolean(player.camOn && peer && peer.remoteVideoStream && !hasRelayVideo);
+  card.root.classList.toggle('has-video', showAnyP2P);
+  card.root.classList.toggle('has-relay-video', hasRelayVideo);
+  if (!player.camOn) {
+    card.hasRelayFrame = false;
+  }
+}
+
+// ---------- Bot-Host TTS, Cue Sounds & Strict Media Policy ----------
+let cachedRuVoice = null;
+
+function pickRussianVoice() {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices() || [];
+  if (voices.length === 0) return cachedRuVoice;
+  const ruVoices = voices.filter((v) => String(v.lang || '').toLowerCase().startsWith('ru'));
+  if (ruVoices.length === 0) return null;
+  const preferred =
+    ruVoices.find((v) => /google|microsoft|dmitry|pavel|irina|milena|yuri|svetlana/i.test(v.name)) ||
+    ruVoices[0];
+  cachedRuVoice = preferred;
+  return preferred;
+}
+
+if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  window.speechSynthesis.onvoiceschanged = () => {
+    pickRussianVoice();
+  };
+  pickRussianVoice();
+}
+
+function playBotTone(soundKind = 'phase') {
+  if (!state.botVoiceEnabled || media.deafened) return;
+  const ctx = ensureAudioContext();
+  if (!ctx || ctx.state !== 'running') return;
+  const vol = Math.max(0.02, (media.masterVolume / 100) * 0.12);
+
+  const notesByKind = {
+    night: [
+      { f: 329.63, t: 0, d: 0.22 },
+      { f: 246.94, t: 0.18, d: 0.32 },
+    ],
+    morning: [
+      { f: 440, t: 0, d: 0.15 },
+      { f: 554.37, t: 0.13, d: 0.15 },
+      { f: 659.25, t: 0.26, d: 0.26 },
+    ],
+    turn: [{ f: 587.33, t: 0, d: 0.14 }],
+    vote: [
+      { f: 523.25, t: 0, d: 0.12 },
+      { f: 659.25, t: 0.14, d: 0.18 },
+    ],
+    eliminated: [
+      { f: 220, t: 0, d: 0.22 },
+      { f: 164.81, t: 0.2, d: 0.35 },
+    ],
+    win: [
+      { f: 523.25, t: 0, d: 0.16 },
+      { f: 659.25, t: 0.14, d: 0.16 },
+      { f: 783.99, t: 0.28, d: 0.34 },
+    ],
+    nomination: [{ f: 493.88, t: 0, d: 0.16 }],
+    prompt: [{ f: 523.25, t: 0, d: 0.14 }],
+    phase: [{ f: 440, t: 0, d: 0.14 }],
+  };
+
+  const notes = notesByKind[soundKind] || notesByKind.phase;
+  const now = ctx.currentTime;
+  for (const n of notes) {
+    try {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.f, now + n.t);
+      g.gain.setValueAtTime(0.0001, now + n.t);
+      g.gain.exponentialRampToValueAtTime(vol, now + n.t + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + n.t + n.d);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now + n.t);
+      osc.stop(now + n.t + n.d + 0.02);
+    } catch {
+      // ignore audio graph errors
+    }
+  }
+}
+
+let botAudioEl = null;
+
+function ensureBotAudioEl() {
+  if (!botAudioEl) {
+    botAudioEl = document.createElement('audio');
+    botAudioEl.playsInline = true;
+    botAudioEl.preload = 'auto';
+  }
+  botAudioEl.volume = Math.max(0.15, Math.min(1, media.masterVolume / 100));
+  botAudioEl.muted = media.deafened || !state.botVoiceEnabled;
+  applySpeakerSinkToElement(botAudioEl);
+  return botAudioEl;
+}
+
+function stopBotVoicePlayback() {
+  if (botAudioEl) {
+    try {
+      botAudioEl.pause();
+      botAudioEl.currentTime = 0;
+    } catch {}
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try { window.speechSynthesis.cancel(); } catch {}
+  }
+}
+
+function speakBrowserFallback(text) {
+  if (!text || !state.botVoiceEnabled || media.deafened) return;
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'ru-RU';
+    utter.rate = 0.98;
+    utter.pitch = 0.94;
+    utter.volume = Math.max(0.15, Math.min(1, media.masterVolume / 100));
+    const voice = pickRussianVoice();
+    if (voice) utter.voice = voice;
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // ignore speech synthesis restrictions
+  }
+}
+
+function speakBotPhrase(text, soundKind = 'phase', audioUrl = null) {
+  if (!text) return;
+  if (!state.botVoiceEnabled || media.deafened) return;
+  playBotTone(soundKind);
+  stopBotVoicePlayback();
+
+  if (audioUrl) {
+    const el = ensureBotAudioEl();
+    el.src = audioUrl;
+    el.onerror = () => {
+      speakBrowserFallback(text);
+    };
+    const p = el.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        speakBrowserFallback(text);
+      });
+    }
+    return;
+  }
+
+  speakBrowserFallback(text);
+}
+
+function handleBotSpeechEvent(payload) {
+  if (!payload || !payload.text) return;
+  const sid = Number(payload.speechId || 0);
+  if (sid && sid <= state.lastSpokenSpeechId) return;
+  if (sid) state.lastSpokenSpeechId = sid;
+  if (els.botSpeechText) {
+    els.botSpeechText.textContent = payload.text;
+  }
+  speakBotPhrase(payload.text, payload.sound || 'phase', payload.audioUrl || null);
+}
+
+function enforceGameMediaPolicy(game) {
+  const policy = game?.mediaPolicy || null;
+  const myId = state.playerId;
+  const isForcedMuted = Boolean(policy && Array.isArray(policy.forcedMutedIds) && policy.forcedMutedIds.includes(myId));
+  const isForcedCamHidden = Boolean(
+    policy && Array.isArray(policy.forcedCamHiddenIds) && policy.forcedCamHiddenIds.includes(myId)
+  );
+  const isNight = Boolean(policy && policy.nightMode);
+  const isElimLocked = Boolean(game?.eliminatedInfo?.[myId]?.fullyMuted);
+  const currentSpeakerId = policy ? policy.currentSpeakerId : null;
+
+  const prevSpeaker = media.prevSpeakerId;
+  const prevNight = media.prevNightMode;
+
+  media.forcedMuted = isForcedMuted;
+  media.forcedCamHidden = isForcedCamHidden;
+  media.prevSpeakerId = currentSpeakerId;
+  media.prevNightMode = isNight;
+
+  // 1. Локальный микрофон
+  if (isForcedMuted) {
+    if (media.loopbackActive) {
+      stopMicLoopback();
+    }
+    if (media.audioTrack && media.audioTrack.enabled) {
+      media.audioTrack.enabled = false;
+    }
+    if (media.micOn) {
+      media.micOn = false;
+      syncRelaySenders();
+      syncMediaStateToServer();
+    }
+  } else if (currentSpeakerId === myId && prevSpeaker !== myId) {
+    showToast('🎙️ Ваша очередь говорить — микрофон включён!');
+    enableMic({ silentIfDenied: true });
+  }
+
+  // 2. Локальная камера
+  if (isElimLocked) {
+    media.userWantedCam = false;
+    if (media.camOn || media.videoTrack) {
+      disableCamera();
+    }
+  } else if (isForcedCamHidden) {
+    if (media.camOn) {
+      media.userWantedCam = true;
+      disableCamera({ preserveWanted: true });
+    }
+  } else if (prevNight && !isNight && media.userWantedCam && !media.camOn) {
+    enableCamera();
+  }
+
+  // 3. Приёмная сторона (защита от утечек аудио/видео других игроков)
+  applySpeakerSettingsToAll();
+  for (const p of state.room?.players || []) {
+    if (p.id !== myId) {
+      syncRemoteCardVideo(p.id);
+    }
+  }
+}
+
+// ---------- Game Actions, Timer, Role Secret Card & Contextual Action Bar ----------
+async function runGameAction(type, extra = {}) {
+  if (!state.code || !state.playerId || !state.token) return;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(state.code)}/game-action`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: state.playerId,
+        token: state.token,
+        type,
+        ...extra,
+      }),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function formatCountdown(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function updatePhaseTimerDisplay() {
+  const game = state.room?.game;
+  if (!game || !game.active) {
+    els.phaseTimerLabel.classList.add('hidden');
+    return;
+  }
+
+  if (game.paused) {
+    if (game.pausedRemainingMs !== null && game.pausedRemainingMs !== undefined) {
+      els.phaseTimerLabel.textContent = formatCountdown(game.pausedRemainingMs);
+      els.phaseTimerLabel.classList.remove('hidden', 'is-urgent', 'is-leadin');
+    } else {
+      els.phaseTimerLabel.classList.add('hidden');
+    }
+    return;
+  }
+
+  if (!game.hasTimer) {
+    els.phaseTimerLabel.classList.add('hidden');
+    return;
+  }
+
+  const nowServer = Date.now() + state.phaseClockOffsetMs;
+
+  // Строго: пока ведущий не договорил фразу — таймер не идёт вниз и держит полное время игрока
+  if (game.speakingLeadIn || (game.timerStartsAt && nowServer < game.timerStartsAt)) {
+    const fullMs = game.phaseDurationMs || (game.phaseEndsAt && game.timerStartsAt ? game.phaseEndsAt - game.timerStartsAt : 0);
+    els.phaseTimerLabel.textContent = `🎙️ ${formatCountdown(fullMs)}`;
+    els.phaseTimerLabel.classList.remove('hidden', 'is-urgent');
+    els.phaseTimerLabel.classList.add('is-leadin');
+    return;
+  }
+
+  if (!game.phaseEndsAt) {
+    els.phaseTimerLabel.classList.add('hidden');
+    return;
+  }
+
+  const remMs = Math.max(0, game.phaseEndsAt - nowServer);
+  els.phaseTimerLabel.textContent = formatCountdown(remMs);
+  els.phaseTimerLabel.classList.remove('hidden', 'is-leadin');
+  els.phaseTimerLabel.classList.toggle('is-urgent', remMs <= 10_000);
+}
+
+function startPhaseTimerLoop() {
+  if (state.phaseTimerInterval) return;
+  state.phaseTimerInterval = setInterval(updatePhaseTimerDisplay, 250);
+}
+
+function stopPhaseTimerLoop() {
+  if (state.phaseTimerInterval) {
+    clearInterval(state.phaseTimerInterval);
+    state.phaseTimerInterval = null;
+  }
+}
+
+function canReorderSeats() {
+  const room = state.room;
+  if (!room || room.hostId !== state.playerId) return false;
+  const game = room.game;
+  return !game || !game.active || game.phase === 'GAME_OVER';
+}
+
+function handleSwapButtonClick(playerId) {
+  if (!canReorderSeats()) return;
+  if (!state.swapSourceId) {
+    state.swapSourceId = playerId;
+    const p = state.room?.players.find((pl) => pl.id === playerId);
+    showToast(`Выбрано место №${p ? p.seat : '?'} — нажмите ⇄ на карточке второго игрока`);
+    renderRoom();
+    return;
+  }
+  if (state.swapSourceId === playerId) {
+    state.swapSourceId = null;
+    renderRoom();
+    return;
+  }
+  const sourceId = state.swapSourceId;
+  state.swapSourceId = null;
+  runHostAction('swap-seats', { sourceId, targetId: playerId });
+}
+
+function getPhaseDisplayLabel(game) {
+  if (!game || !game.active) return 'Лобби';
+  if (game.phase === 'DAY_SPEECH') return `День ${game.dayNumber} · Речь`;
+  if (game.phase === 'DAY_NOMINATE_PROMPT') return `День ${game.dayNumber} · Выставление`;
+  if (game.phase === 'MORNING_RESULT') return `Утро · День ${game.dayNumber}`;
+  if (game.phase === 'DEFENSE_SPEECH') {
+    return game.isAutocatastrophe ? 'Автокатастрофа · Речь' : 'Оправдательная речь';
+  }
+  if (game.phase === 'VOTING_CANDIDATE') {
+    return game.isAutocatastrophe ? 'Автокатастрофа · Голосование' : 'Голосование';
+  }
+  return PHASE_LABELS[game.phase] || game.phase;
+}
+
+function renderRoleSecretCard(game) {
+  if (!game || !game.active || !game.myRole) {
+    els.myRolePillBtn.classList.add('hidden');
+    els.roleSecretCard.classList.add('hidden');
+    return;
+  }
+
+  const roleCode = game.myRole.role;
+  const roleLabel = game.myRole.label;
+
+  els.myRolePillBtn.classList.remove('hidden');
+  els.myRolePillBtn.textContent = state.roleBlurred ? '🎭 Роль скрыта' : `🎭 ${roleLabel}`;
+
+  els.roleSecretCard.classList.remove('hidden');
+  els.roleSecretTitle.textContent = `🎭 Ваша роль: ${state.roleBlurred ? '•••' : roleLabel}`;
+  els.toggleRoleBlurBtn.textContent = state.roleBlurred ? 'Показать' : 'Скрыть';
+  els.roleSecretBody.classList.toggle('is-hidden-role', state.roleBlurred);
+
+  els.roleSecretBody.innerHTML = '';
+
+  const introDiv = document.createElement('div');
+  const roleStrong = document.createElement('strong');
+  roleStrong.textContent = roleLabel;
+  introDiv.append(roleStrong, document.createTextNode(` — ${ROLE_DESCRIPTIONS[roleCode] || ''}`));
+  els.roleSecretBody.appendChild(introDiv);
+
+  if (Array.isArray(game.mafiaTeam) && game.mafiaTeam.length > 0) {
+    const teamDiv = document.createElement('div');
+    teamDiv.style.marginTop = '6px';
+    teamDiv.style.color = '#fca5a5';
+    const lbl = document.createElement('strong');
+    lbl.textContent = 'Команда мафии: ';
+    const teamText = game.mafiaTeam
+      .map((m) => `№${m.seat} ${m.name} (${m.label})`)
+      .join(', ');
+    teamDiv.append(lbl, document.createTextNode(teamText));
+    els.roleSecretBody.appendChild(teamDiv);
+  }
+
+  if (roleCode === 'sheriff') {
+    const checksWrap = document.createElement('div');
+    checksWrap.style.marginTop = '6px';
+    if (Array.isArray(game.sheriffChecks) && game.sheriffChecks.length > 0) {
+      const hdr = document.createElement('strong');
+      hdr.textContent = 'Проверки шерифа:';
+      checksWrap.appendChild(hdr);
+      for (const c of game.sheriffChecks) {
+        const row = document.createElement('div');
+        const verdict = document.createElement('strong');
+        verdict.style.color = c.isMafia ? '#fda4af' : '#86efac';
+        verdict.textContent = c.isMafia ? 'МАФИЯ' : 'МИРНЫЙ';
+        row.append(
+          document.createTextNode(`Ночь ${c.night}: Игрок №${c.seat} (${c.name}) — `),
+          verdict
+        );
+        checksWrap.appendChild(row);
+      }
+    } else {
+      checksWrap.style.color = '#cbd5e1';
+      checksWrap.textContent = 'Проверок пока нет.';
+    }
+    els.roleSecretBody.appendChild(checksWrap);
+  }
+
+  const isMafia = roleCode === 'mafia' || roleCode === 'don';
+  els.mafiaChatWrap.classList.toggle('hidden', !isMafia);
+  if (isMafia) {
+    const msgs = Array.isArray(game.mafiaMessages) ? game.mafiaMessages : [];
+    const stickBottom =
+      els.mafiaChatMessages.scrollHeight - els.mafiaChatMessages.scrollTop - els.mafiaChatMessages.clientHeight < 36;
+    els.mafiaChatMessages.innerHTML = '';
+    for (const m of msgs) {
+      const row = document.createElement('div');
+      row.textContent = `№${m.seat} ${m.author}: ${m.text}`;
+      els.mafiaChatMessages.appendChild(row);
+    }
+    if (stickBottom) {
+      els.mafiaChatMessages.scrollTop = els.mafiaChatMessages.scrollHeight;
+    }
+  }
+}
+
+function renderCornerRoleWidget(game) {
+  if (!game || !game.active || !game.myRole) {
+    els.cornerRoleWidget.classList.add('hidden');
+    return;
+  }
+  const roleCode = game.myRole.role;
+  const roleLabel = game.myRole.label;
+  els.cornerRoleWidget.className = `corner-role-widget role-${roleCode}${state.roleBlurred ? ' is-blurred' : ''}`;
+  els.cornerRoleIcon.textContent = ROLE_ICONS[roleCode] || '🎭';
+  els.cornerRoleName.textContent = roleLabel;
+  els.cornerRoleToggleBtn.textContent = state.roleBlurred ? '🙈' : '👁️';
+}
+
+function renderRoleRevealModal(game) {
+  const showModal = Boolean(
+    game &&
+      game.active &&
+      game.phase === 'ROLE_REVEAL' &&
+      game.myRole &&
+      !game.roleAcceptProgress?.viewerAccepted
+  );
+
+  els.roleRevealModal.classList.toggle('hidden', !showModal);
+  if (!showModal) return;
+
+  const roleCode = game.myRole.role;
+  const roleLabel = game.myRole.label;
+  els.roleRevealCard.className = `role-reveal-card role-${roleCode}`;
+  els.roleRevealEmblem.textContent = ROLE_ICONS[roleCode] || '🎭';
+  els.roleRevealName.textContent = roleLabel;
+  els.roleRevealDesc.textContent = ROLE_DESCRIPTIONS[roleCode] || '';
+
+  if (Array.isArray(game.mafiaTeam) && game.mafiaTeam.length > 0) {
+    const teamText = game.mafiaTeam.map((m) => `№${m.seat} ${m.name} (${m.label})`).join(', ');
+    els.roleRevealTeam.textContent = `Ваша команда мафии: ${teamText}`;
+    els.roleRevealTeam.classList.remove('hidden');
+  } else {
+    els.roleRevealTeam.classList.add('hidden');
+  }
+
+  const prog = game.roleAcceptProgress || { accepted: 0, total: 0 };
+  els.roleRevealProgress.textContent = `Приняли роль: ${prog.accepted} / ${prog.total} — круг начнётся, когда все подтвердят`;
+  els.acceptRoleBtn.disabled = Boolean(game.paused);
+}
+
+function buildBotControlSection(bcp) {
+  if (!bcp) return null;
+  const sec = document.createElement('div');
+  sec.className = 'action-bar-section';
+
+  const title = document.createElement('div');
+  title.className = 'action-bar-title';
+  const tag = document.createElement('span');
+  tag.className = 'action-bar-bot-tag';
+  tag.textContent = '🎮 ЗА БОТОВ';
+  title.appendChild(tag);
+
+  const wrap = document.createElement('div');
+  wrap.className = 'action-bar-buttons';
+
+  if (bcp.action === 'bot_accept_roles') {
+    title.appendChild(document.createTextNode(`Подтвердите роли ботов (${bcp.bots.length})`));
+    const allBtn = document.createElement('button');
+    allBtn.type = 'button';
+    allBtn.className = 'btn btn-primary btn-sm';
+    allBtn.textContent = `✓ Принять за всех ботов (${bcp.bots.length})`;
+    allBtn.addEventListener('click', () => runGameAction('accept-all-bots'));
+    wrap.appendChild(allBtn);
+
+    for (const b of bcp.bots) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'target-num-btn';
+      btn.textContent = `№${b.seat} ${b.name} (${b.roleLabel})`;
+      btn.title = 'Нажмите, чтобы принять роль за этого бота';
+      btn.addEventListener('click', () => runGameAction('accept-role', { asBotId: b.id }));
+      wrap.appendChild(btn);
+    }
+  } else if (bcp.action === 'bot_speech') {
+    title.appendChild(document.createTextNode(`Ход бота №${bcp.seat} (${bcp.name})`));
+    if (bcp.canNominate && bcp.targets.length > 0) {
+      const nomLbl = document.createElement('span');
+      nomLbl.style.fontSize = '0.78rem';
+      nomLbl.style.color = '#cbd5e1';
+      nomLbl.textContent = 'Выставить:';
+      wrap.appendChild(nomLbl);
+      for (const t of bcp.targets) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'target-num-btn';
+        btn.textContent = `№${t.seat}`;
+        btn.addEventListener('click', () =>
+          runGameAction('nominate', { asBotId: bcp.botId, targetId: t.id })
+        );
+        wrap.appendChild(btn);
+      }
+    }
+    const endBtn = document.createElement('button');
+    endBtn.type = 'button';
+    endBtn.className = 'btn btn-primary btn-sm';
+    endBtn.textContent = `⏭ Закончить речь за №${bcp.seat}`;
+    endBtn.addEventListener('click', () => runGameAction('end-speech', { asBotId: bcp.botId }));
+    wrap.appendChild(endBtn);
+  } else if (bcp.action === 'bot_nominate_prompt') {
+    title.appendChild(document.createTextNode(`№${bcp.seat} (${bcp.name}): Кого выставить?`));
+    for (const t of bcp.targets || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'target-num-btn';
+      btn.textContent = `№${t.seat} ${t.name}`;
+      btn.addEventListener('click', () =>
+        runGameAction('nominate', { asBotId: bcp.botId, targetId: t.id })
+      );
+      wrap.appendChild(btn);
+    }
+    const absBtn = document.createElement('button');
+    absBtn.type = 'button';
+    absBtn.className = 'btn btn-secondary btn-sm';
+    absBtn.textContent = 'Воздержаться';
+    absBtn.addEventListener('click', () =>
+      runGameAction('nominate', { asBotId: bcp.botId, abstain: true })
+    );
+    wrap.appendChild(absBtn);
+  } else if (bcp.action === 'bot_night') {
+    const roleLabel =
+      bcp.nightRole === 'mafia'
+        ? 'Мафии (бот)'
+        : bcp.nightRole === 'sheriff'
+          ? `Шерифа №${bcp.seat}`
+          : `Доктора №${bcp.seat}`;
+    title.appendChild(document.createTextNode(`Ночной выбор за ${roleLabel}`));
+    for (const t of bcp.targets || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'target-num-btn';
+      let lbl = `№${t.seat} ${t.name}`;
+      if (t.isMafia) lbl += ' (маф)';
+      if (t.blocked) {
+        btn.disabled = true;
+        lbl += ' (блок)';
+      }
+      btn.textContent = lbl;
+      btn.addEventListener('click', () =>
+        runGameAction('night-action', { asBotId: bcp.botId, targetId: t.id, confirm: true })
+      );
+      wrap.appendChild(btn);
+    }
+  } else if (bcp.action === 'bot_vote') {
+    title.appendChild(document.createTextNode(`Голоса ботов за игрока №${bcp.candidateSeat}`));
+    const allVoteBtn = document.createElement('button');
+    allVoteBtn.type = 'button';
+    allVoteBtn.className = 'btn btn-primary btn-xs';
+    allVoteBtn.textContent = `🗳️ Все боты ЗА №${bcp.candidateSeat}`;
+    allVoteBtn.addEventListener('click', () => runGameAction('bot-bulk-vote', { vote: true }));
+
+    const allPassBtn = document.createElement('button');
+    allPassBtn.type = 'button';
+    allPassBtn.className = 'btn btn-secondary btn-xs';
+    allPassBtn.textContent = 'Все боты: Пас';
+    allPassBtn.addEventListener('click', () => runGameAction('bot-bulk-vote', { pass: true }));
+
+    wrap.append(allVoteBtn, allPassBtn);
+    for (const b of bcp.bots) {
+      const vBtn = document.createElement('button');
+      vBtn.type = 'button';
+      vBtn.className = 'target-num-btn';
+      vBtn.textContent = `№${b.seat}: ЗА`;
+      vBtn.addEventListener('click', () => runGameAction('vote', { asBotId: b.id, vote: true }));
+
+      const pBtn = document.createElement('button');
+      pBtn.type = 'button';
+      pBtn.className = 'btn btn-secondary btn-xs';
+      pBtn.textContent = `№${b.seat}: Пас`;
+      pBtn.addEventListener('click', () => runGameAction('vote', { asBotId: b.id, pass: true }));
+      wrap.append(vBtn, pBtn);
+    }
+  }
+
+  sec.append(title, wrap);
+  return sec;
+}
+
+function renderGameActionBar(game, amHost) {
+  if (!game || !game.active) {
+    state.lastActionBarSig = '';
+    els.gameActionBar.classList.add('hidden');
+    els.gameActionBar.innerHTML = '';
+    return;
+  }
+
+  const sig = JSON.stringify({
+    p: game.phase,
+    paused: game.paused,
+    lead: game.speakingLeadIn,
+    sp: game.currentSpeakerId,
+    acc: game.roleAcceptProgress,
+    nom: game.nominationPrompt,
+    night: game.nightPrompt,
+    vote: game.votingPrompt,
+    bot: game.botControlPrompt,
+    win: game.winner,
+    host: amHost,
+  });
+
+  if (sig === state.lastActionBarSig) return;
+  state.lastActionBarSig = sig;
+  els.gameActionBar.innerHTML = '';
+
+  // 1. Пауза
+  if (game.paused) {
+    const sec = document.createElement('div');
+    sec.className = 'action-bar-section';
+    const title = document.createElement('div');
+    title.className = 'action-bar-title';
+    title.textContent = '⏸ Игра на паузе — таймер и бот-ведущий остановлены';
+    sec.appendChild(title);
+
+    if (amHost) {
+      const wrap = document.createElement('div');
+      wrap.className = 'action-bar-buttons';
+      const resumeBtn = document.createElement('button');
+      resumeBtn.className = 'btn btn-primary btn-sm';
+      resumeBtn.textContent = '▶ Продолжить игру';
+      resumeBtn.addEventListener('click', () => runGameAction('pause'));
+      wrap.appendChild(resumeBtn);
+      sec.appendChild(wrap);
+    }
+    els.gameActionBar.appendChild(sec);
+    els.gameActionBar.classList.remove('hidden');
+    return;
+  }
+
+  // 2. Конец игры
+  if (game.phase === 'GAME_OVER') {
+    const sec = document.createElement('div');
+    sec.className = 'action-bar-section';
+    const title = document.createElement('div');
+    title.className = 'action-bar-title';
+    title.textContent = `🏆 ${game.winnerText || 'Партия завершена'}`;
+    sec.appendChild(title);
+
+    if (amHost) {
+      const wrap = document.createElement('div');
+      wrap.className = 'action-bar-buttons';
+      const backBtn = document.createElement('button');
+      backBtn.className = 'btn btn-primary btn-sm';
+      backBtn.textContent = '🔄 Вернуться в лобби';
+      backBtn.addEventListener('click', () => runGameAction('stop'));
+      wrap.appendChild(backBtn);
+      sec.appendChild(wrap);
+    }
+    els.gameActionBar.appendChild(sec);
+    els.gameActionBar.classList.remove('hidden');
+    return;
+  }
+
+  let hasAnySection = false;
+
+  // 3. Ожидание принятия ролей всеми игроками
+  if (game.phase === 'ROLE_REVEAL' && game.roleAcceptProgress?.viewerAccepted) {
+    const prog = game.roleAcceptProgress;
+    const sec = document.createElement('div');
+    sec.className = 'action-bar-section';
+    const title = document.createElement('div');
+    title.className = 'action-bar-title';
+    title.textContent = `✓ Вы приняли роль · Ожидаем остальных игроков: ${prog.accepted} / ${prog.total}`;
+    sec.appendChild(title);
+    els.gameActionBar.appendChild(sec);
+    hasAnySection = true;
+  }
+
+  // 4. Ночное действие игрока (видно ТОЛЬКО живой активной роли)
+  if (game.nightPrompt) {
+    const np = game.nightPrompt;
+    const sec = document.createElement('div');
+    sec.className = 'action-bar-section';
+    const title = document.createElement('div');
+    title.className = 'action-bar-title';
+    title.textContent = `🌙 ${np.title}`;
+    sec.appendChild(title);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'action-bar-buttons';
+
+    const myVoteTargetId = np.mafiaVotes ? np.mafiaVotes[state.playerId] : null;
+    const voteCounts = {};
+    if (np.mafiaVotes) {
+      for (const tid of Object.values(np.mafiaVotes)) {
+        voteCounts[tid] = (voteCounts[tid] || 0) + 1;
+      }
+    }
+
+    for (const t of np.targets || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'target-num-btn';
+      if (myVoteTargetId === t.id) btn.classList.add('is-selected');
+      let label = `№${t.seat} ${t.name}`;
+      if (t.isMafia) label += ' (маф)';
+      if (voteCounts[t.id]) label += ` · ${voteCounts[t.id]}`;
+      if (t.blocked) {
+        btn.disabled = true;
+        btn.title = 'Нельзя лечить две ночи подряд';
+        label += ' (блок)';
+      }
+      btn.textContent = label;
+      btn.addEventListener('click', () => runGameAction('night-action', { targetId: t.id }));
+      wrap.appendChild(btn);
+    }
+
+    if (np.canConfirmAsDon && myVoteTargetId) {
+      const confirmBtn = document.createElement('button');
+      confirmBtn.type = 'button';
+      confirmBtn.className = 'btn btn-primary btn-sm';
+      confirmBtn.textContent = '✓ Утвердить выстрел (Дон)';
+      confirmBtn.addEventListener('click', () =>
+        runGameAction('night-action', { targetId: myVoteTargetId, confirm: true })
+      );
+      wrap.appendChild(confirmBtn);
+    }
+
+    sec.appendChild(wrap);
+    els.gameActionBar.appendChild(sec);
+    hasAnySection = true;
+  }
+
+  // 5. Голосование игрока (скрыто для самого кандидата и для уже проголосовавших!)
+  if (game.votingPrompt && game.votingPrompt.canVote) {
+    const vp = game.votingPrompt;
+    const sec = document.createElement('div');
+    sec.className = 'action-bar-section';
+    const title = document.createElement('div');
+    title.className = 'action-bar-title';
+    title.textContent = `🗳️ Кто голосует за игрока ${vp.candidateSeat}?`;
+    sec.appendChild(title);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'action-bar-buttons';
+
+    const voteBtn = document.createElement('button');
+    voteBtn.type = 'button';
+    voteBtn.className = 'btn btn-primary btn-sm';
+    voteBtn.textContent = `🗳️ Проголосовать за №${vp.candidateSeat}`;
+    voteBtn.addEventListener('click', () => runGameAction('vote', { vote: true }));
+
+    const passBtn = document.createElement('button');
+    passBtn.type = 'button';
+    passBtn.className = 'btn btn-secondary btn-sm';
+    passBtn.textContent = 'Пропустить';
+    passBtn.addEventListener('click', () => runGameAction('vote', { pass: true }));
+
+    wrap.append(voteBtn, passBtn);
+    sec.appendChild(wrap);
+    els.gameActionBar.appendChild(sec);
+    hasAnySection = true;
+  }
+
+  // 6. Вопрос «Кого вы хотите выставить?» после минуты
+  if (game.nominationPrompt && game.nominationPrompt.isAfterMinute) {
+    const sec = document.createElement('div');
+    sec.className = 'action-bar-section';
+    const title = document.createElement('div');
+    title.className = 'action-bar-title';
+    title.textContent = '⚖️ Кого вы хотите выставить?';
+    sec.appendChild(title);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'action-bar-buttons';
+
+    for (const t of game.nominationPrompt.targets || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'target-num-btn';
+      btn.textContent = `№${t.seat} ${t.name}`;
+      btn.addEventListener('click', () => runGameAction('nominate', { targetId: t.id }));
+      wrap.appendChild(btn);
+    }
+
+    const abstainBtn = document.createElement('button');
+    abstainBtn.type = 'button';
+    abstainBtn.className = 'btn btn-secondary btn-sm';
+    abstainBtn.textContent = 'Воздержаться';
+    abstainBtn.addEventListener('click', () => runGameAction('nominate', { abstain: true }));
+    wrap.appendChild(abstainBtn);
+
+    sec.appendChild(wrap);
+    els.gameActionBar.appendChild(sec);
+    hasAnySection = true;
+  }
+
+  // 7. Текущая речь игрока (День / Оправдательная / Прощальная)
+  const isMySpeech =
+    game.currentSpeakerId === state.playerId &&
+    (game.phase === 'DAY_SPEECH' || game.phase === 'DEFENSE_SPEECH' || game.phase === 'LAST_WORD');
+  if (isMySpeech) {
+    const sec = document.createElement('div');
+    sec.className = 'action-bar-section';
+    const title = document.createElement('div');
+    title.className = 'action-bar-title';
+    if (game.speakingLeadIn) {
+      title.textContent = '🎙️ Ведущий объявляет ваш ход — время пойдёт сразу после его фразы…';
+    } else if (game.phase === 'LAST_WORD') {
+      title.textContent = '🕯️ Ваша прощальная речь (30 сек)';
+    } else if (game.phase === 'DEFENSE_SPEECH') {
+      title.textContent = '🛡️ Ваша оправдательная речь (30 сек)';
+    } else {
+      title.textContent = '🎙️ Ваша минута — микрофон включён только у вас';
+    }
+    sec.appendChild(title);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'action-bar-buttons';
+
+    if (game.nominationPrompt && !game.nominationPrompt.isAfterMinute && game.nominationPrompt.targets.length > 0) {
+      const nomLbl = document.createElement('span');
+      nomLbl.style.fontSize = '0.78rem';
+      nomLbl.style.color = '#cbd5e1';
+      nomLbl.textContent = 'Выставить:';
+      wrap.appendChild(nomLbl);
+
+      for (const t of game.nominationPrompt.targets) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'target-num-btn';
+        btn.textContent = `№${t.seat}`;
+        btn.title = `Выставить игрока №${t.seat} (${t.name})`;
+        btn.addEventListener('click', () => runGameAction('nominate', { targetId: t.id }));
+        wrap.appendChild(btn);
+      }
+    }
+
+    const endBtn = document.createElement('button');
+    endBtn.type = 'button';
+    endBtn.className = 'btn btn-primary btn-sm';
+    endBtn.textContent = '⏭ Закончить речь';
+    endBtn.addEventListener('click', () => runGameAction('end-speech'));
+    wrap.appendChild(endBtn);
+
+    sec.appendChild(wrap);
+    els.gameActionBar.appendChild(sec);
+    hasAnySection = true;
+  }
+
+  // 8. Панель ручного управления за ботов (только для хоста, если включён режим ручного управления)
+  if (amHost && game.botControlPrompt) {
+    const botSec = buildBotControlSection(game.botControlPrompt);
+    if (botSec) {
+      els.gameActionBar.appendChild(botSec);
+      hasAnySection = true;
+    }
+  }
+
+  els.gameActionBar.classList.toggle('hidden', !hasAnySection);
+}
+
+function renderGameUI(room) {
+  const game = room.game;
+  const amHost = room.hostId === state.playerId;
+
+  if (game && game.serverNow) {
+    state.phaseClockOffsetMs = game.serverNow - Date.now();
+  }
+
+  // Bot Banner
+  if (game && game.active) {
+    els.botBanner.classList.remove('hidden');
+    els.botBanner.classList.toggle('is-night', Boolean(game.mediaPolicy?.nightMode));
+    els.phaseBadge.textContent = getPhaseDisplayLabel(game);
+    els.pausedBadge.classList.toggle('hidden', !game.paused);
+    els.botSpeechText.textContent = game.lastBotText || '';
+  } else {
+    els.botBanner.classList.add('hidden');
+  }
+
+  // Host Panel Setup / Active Controls + Bot Mode Toggle
+  if (amHost) {
+    const inProgress = Boolean(game && game.active && game.phase !== 'GAME_OVER');
+    els.hostLobbySetup.classList.toggle('hidden', inProgress);
+    els.hostActiveControls.classList.toggle('hidden', !inProgress);
+
+    if (game && game.settings) {
+      els.hostMafiaCountSelect.value = String(game.settings.mafiaCount ?? 'auto');
+      els.hostSheriffToggle.checked = Boolean(game.settings.enableSheriff);
+      els.hostDoctorToggle.checked = Boolean(game.settings.enableDoctor);
+    }
+
+    const botCount = room.players.filter((p) => p.isBot).length;
+    els.botsCountLabel.textContent = `Ботов: ${botCount}`;
+    els.removeBotBtn.disabled = botCount === 0;
+    els.addBotBtn.disabled = room.players.length >= room.maxPlayers;
+    els.startGameBtn.disabled = room.players.length < 2;
+
+    els.hostBotModeRow.classList.toggle('hidden', botCount === 0);
+    const manualBots = Boolean(game?.settings?.manualBotControl);
+    els.toggleBotModeBtn.textContent = manualBots
+      ? '🎮 Боты: Управляю вручную (нажать для Авто)'
+      : '🤖 Боты: Авто (нажать, чтобы управлять за них)';
+    els.toggleBotModeBtn.classList.toggle('btn-manual-bots', manualBots);
+
+    els.pauseGameBtn.textContent = game?.paused ? '▶ Продолжить' : '⏸ Пауза';
+    els.pauseGameBtn.classList.toggle('btn-primary', Boolean(game?.paused));
+    els.pauseGameBtn.classList.toggle('btn-secondary', !game?.paused);
+  }
+
+  if (!canReorderSeats() && state.swapSourceId) {
+    state.swapSourceId = null;
+  }
+
+  renderRoleSecretCard(game);
+  renderCornerRoleWidget(game);
+  renderRoleRevealModal(game);
+  renderGameActionBar(game, amHost);
+  updatePhaseTimerDisplay();
+  enforceGameMediaPolicy(game);
+}
+
+// ---------- Stage Cards ----------
+function updatePeerCardRtcBadge(playerId, rtcState, restartCount = 0, relayActive = false) {
+  const card = cardsById.get(playerId);
+  if (!card || !card.rtcPill) return;
+  if (rtcState === 'connected') {
+    card.rtcPill.textContent = 'P2P ✓';
+    card.rtcPill.style.color = '#86efac';
+  } else if (relayActive && state.ws && state.ws.readyState === WebSocket.OPEN) {
+    card.rtcPill.textContent = 'Реле ✓';
+    card.rtcPill.style.color = '#7dd3fc';
+  } else if (rtcState === 'failed' || restartCount >= 3) {
+    card.rtcPill.textContent = 'Связь…';
+    card.rtcPill.style.color = '#fda4af';
+  } else {
+    card.rtcPill.textContent = 'Связь…';
+    card.rtcPill.style.color = '#cbd5e1';
+  }
+}
+
+function togglePinPlayer(playerId) {
+  state.pinnedPlayerId = state.pinnedPlayerId === playerId ? null : playerId;
+  renderRoom();
+}
+
+function createCardElements(player) {
+  const isMe = player.id === state.playerId;
+  const isBot = Boolean(player.isBot);
+
+  const root = document.createElement('div');
+  root.className = `peer-card${isBot ? ' is-bot' : ''}`;
+  root.dataset.playerId = player.id;
+
+  const videoEl = document.createElement('video');
+  videoEl.className = `peer-video${isMe && media.mirrorSelf ? ' is-mirrored' : ''}`;
+  videoEl.autoplay = true;
+  videoEl.playsInline = true;
+  videoEl.muted = true;
+
+  let relayImgEl = null;
+  if (!isMe && !isBot) {
+    relayImgEl = document.createElement('img');
+    relayImgEl.className = 'peer-relay-img';
+    relayImgEl.alt = '';
+  }
+
+  const avatarStage = document.createElement('div');
+  avatarStage.className = 'peer-avatar-stage';
+  const avatarCircle = document.createElement('div');
+  avatarCircle.className = 'peer-avatar-circle';
+  avatarStage.appendChild(avatarCircle);
+
+  // Нуарные заглушки для ночи и выбывания
+  const nightOverlay = document.createElement('div');
+  nightOverlay.className = 'peer-overlay-img peer-night-overlay';
+  const nightLbl = document.createElement('span');
+  nightLbl.className = 'overlay-night-label';
+  nightLbl.textContent = 'НОЧЬ';
+  nightOverlay.appendChild(nightLbl);
+
+  const eliminatedOverlay = document.createElement('div');
+  eliminatedOverlay.className = 'peer-overlay-img peer-eliminated-overlay';
+  const elimStamp = document.createElement('span');
+  elimStamp.className = 'overlay-stamp';
+  elimStamp.textContent = 'УБИТ';
+  eliminatedOverlay.appendChild(elimStamp);
+
+  const topBar = document.createElement('div');
+  topBar.className = 'peer-top-bar';
+
+  const topBadges = document.createElement('div');
+  topBadges.className = 'peer-top-badges';
+
+  const seatPill = document.createElement('span');
+  seatPill.className = 'seat-corner-tag';
+
+  const hostPill = document.createElement('span');
+  hostPill.className = 'card-pill card-pill-host hidden';
+  hostPill.textContent = '👑';
+  hostPill.title = 'Хост комнаты';
+
+  const botPill = document.createElement('span');
+  botPill.className = `card-pill${isBot ? '' : ' hidden'}`;
+  botPill.textContent = '🤖 Бот';
+
+  const speakerPill = document.createElement('span');
+  speakerPill.className = 'card-pill card-pill-speaker hidden';
+  speakerPill.textContent = '🎙️ Говорит';
+
+  const nominatedPill = document.createElement('span');
+  nominatedPill.className = 'card-pill card-pill-nominated hidden';
+  nominatedPill.textContent = 'Выставлен';
+
+  const rolePill = document.createElement('span');
+  rolePill.className = 'card-pill card-pill-role hidden';
+
+  const readyPill = document.createElement('span');
+  readyPill.className = 'card-pill card-pill-ready hidden';
+  readyPill.textContent = '✓';
+  readyPill.title = 'Готов';
+
+  let rtcPill = null;
+  if (!isMe && !isBot) {
+    rtcPill = document.createElement('span');
+    rtcPill.className = 'card-pill card-pill-rtc';
+    rtcPill.textContent = 'Связь…';
+  }
+
+  topBadges.append(seatPill, hostPill, botPill, speakerPill, nominatedPill, rolePill, readyPill);
+  if (rtcPill) topBadges.appendChild(rtcPill);
+
+  const topActions = document.createElement('div');
+  topActions.className = 'peer-top-actions';
+
+  const swapBtn = document.createElement('button');
+  swapBtn.className = 'card-action-btn hidden';
+  swapBtn.title = 'Поменять место с другим игроком';
+  swapBtn.textContent = '⇄';
+  swapBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    handleSwapButtonClick(player.id);
+  });
+  topActions.appendChild(swapBtn);
+
+  const pinBtn = document.createElement('button');
+  pinBtn.className = 'card-action-btn';
+  pinBtn.title = 'Увеличить карточку';
+  pinBtn.textContent = '📌';
+  pinBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    togglePinPlayer(player.id);
+  });
+  topActions.appendChild(pinBtn);
+
+  root.addEventListener('dblclick', () => togglePinPlayer(player.id));
+
+  // Drag-and-Drop перестановка мест для хоста
+  root.addEventListener('dragstart', (ev) => {
+    if (!canReorderSeats()) {
+      ev.preventDefault();
+      return;
+    }
+    state.dragSourceId = player.id;
+    root.classList.add('is-dragging');
+    try {
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', player.id);
+    } catch {}
+  });
+
+  root.addEventListener('dragover', (ev) => {
+    if (!canReorderSeats()) return;
+    const srcId = state.dragSourceId;
+    if (!srcId || srcId === player.id) return;
+    ev.preventDefault();
+    try { ev.dataTransfer.dropEffect = 'move'; } catch {}
+    root.classList.add('is-drag-over');
+  });
+
+  root.addEventListener('dragleave', () => {
+    root.classList.remove('is-drag-over');
+  });
+
+  root.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    root.classList.remove('is-drag-over');
+    if (!canReorderSeats()) return;
+    let srcId = state.dragSourceId;
+    if (!srcId) {
+      try { srcId = ev.dataTransfer.getData('text/plain'); } catch {}
+    }
+    state.dragSourceId = null;
+    if (srcId && srcId !== player.id) {
+      state.swapSourceId = null;
+      runHostAction('swap-seats', { sourceId: srcId, targetId: player.id });
+    }
+  });
+
+  root.addEventListener('dragend', () => {
+    state.dragSourceId = null;
+    root.classList.remove('is-dragging');
+    for (const c of cardsById.values()) {
+      c.root.classList.remove('is-drag-over');
+    }
+  });
+
+  let makeHostBtn = null;
+  let kickBtn = null;
+  if (!isMe) {
+    if (!isBot) {
+      makeHostBtn = document.createElement('button');
+      makeHostBtn.className = 'card-action-btn hidden';
+      makeHostBtn.title = 'Передать права хоста';
+      makeHostBtn.textContent = '👑';
+      makeHostBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        runHostAction('transfer-host', { targetId: player.id });
+      });
+      topActions.appendChild(makeHostBtn);
+    }
+
+    kickBtn = document.createElement('button');
+    kickBtn.className = 'card-action-btn danger hidden';
+    kickBtn.title = isBot ? 'Убрать бота' : 'Исключить игрока';
+    kickBtn.textContent = '✕';
+    kickBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      runHostAction('kick', { targetId: player.id });
+    });
+    topActions.appendChild(kickBtn);
+  }
+
+  topBar.append(topBadges, topActions);
+
+  const bottomBar = document.createElement('div');
+  bottomBar.className = 'peer-bottom-bar';
+
+  const namePill = document.createElement('div');
+  namePill.className = 'peer-name-pill';
+  const nameText = document.createElement('span');
+  nameText.className = 'peer-name-text';
+  namePill.appendChild(nameText);
+
+  const mediaIcons = document.createElement('div');
+  mediaIcons.className = 'peer-media-icons';
+
+  if (!isMe && !isBot) {
+    const volWrap = document.createElement('label');
+    volWrap.className = 'peer-volume-wrap';
+    volWrap.title = 'Громкость игрока';
+    const volIcon = document.createElement('span');
+    volIcon.textContent = '🔊';
+    const volSlider = document.createElement('input');
+    volSlider.type = 'range';
+    volSlider.min = '0';
+    volSlider.max = '100';
+    volSlider.value = '100';
+    volSlider.className = 'peer-volume-slider';
+    volSlider.addEventListener('input', () => {
+      const peer = peers.get(player.id);
+      const val = Number(volSlider.value) / 100;
+      if (peer) {
+        peer.volume = val;
+        if (peer.audioEl) {
+          peer.audioEl.volume = Math.max(0, Math.min(1, val * (media.masterVolume / 100)));
+        }
+        if (peer.relayGain && isRemoteAudioAllowed(player.id)) {
+          peer.relayGain.gain.value = Math.max(0, Math.min(1, val * (media.masterVolume / 100)));
+        }
+      }
+    });
+    volWrap.append(volIcon, volSlider);
+    mediaIcons.appendChild(volWrap);
+  }
+
+  const micBadge = document.createElement('span');
+  micBadge.className = 'media-badge';
+
+  const camBadge = document.createElement('span');
+  camBadge.className = 'media-badge';
+
+  if (!isBot) {
+    mediaIcons.append(micBadge, camBadge);
+  }
+  bottomBar.append(namePill, mediaIcons);
+
+  root.append(videoEl);
+  if (relayImgEl) root.append(relayImgEl);
+  root.append(avatarStage, nightOverlay, eliminatedOverlay, topBar, bottomBar);
+
+  return {
+    id: player.id,
+    isBot,
+    root,
+    videoEl,
+    relayImgEl,
+    lastRelayUrl: null,
+    hasRelayFrame: false,
+    avatarCircle,
+    elimStamp,
+    seatPill,
+    hostPill,
+    botPill,
+    speakerPill,
+    nominatedPill,
+    rolePill,
+    readyPill,
+    rtcPill,
+    swapBtn,
+    makeHostBtn,
+    kickBtn,
+    nameText,
+    micBadge,
+    camBadge,
+  };
+}
+
+function renderRoom() {
+  const room = state.room;
+  if (!room) return;
+
+  els.landingShell.classList.add('hidden');
+  els.roomView.classList.remove('hidden');
+
+  if (!isSecureForMedia()) {
+    els.httpsWarningBanner.classList.remove('hidden');
+  } else {
+    els.httpsWarningBanner.classList.add('hidden');
+  }
+
+  els.roomCodeLabel.textContent = room.code;
+  els.inviteUrlText.textContent = getInviteUrl(room.code);
+  els.playersCountLabel.textContent = `${room.players.length} / ${room.maxPlayers}`;
+
+  if (room.locked) {
+    els.roomStatusBadge.textContent = 'Вход закрыт';
+    els.roomStatusBadge.className = 'status-badge status-locked';
+  } else {
+    els.roomStatusBadge.textContent = 'Вход открыт';
+    els.roomStatusBadge.className = 'status-badge status-open';
+  }
+
+  const amHost = room.hostId === state.playerId;
+  els.hostPanel.classList.toggle('hidden', !amHost);
+  if (amHost) {
+    els.toggleLockBtn.textContent = room.locked ? '🔓 Открыть вход' : '🔒 Закрыть вход';
+    els.hostMaxPlayersSelect.value = String(room.maxPlayers);
+  }
+
+  const game = room.game;
+  const policy = game?.mediaPolicy || null;
+  const gameRunning = Boolean(game && game.active && game.phase !== 'GAME_OVER');
+  const reorderAllowed = canReorderSeats();
+  const nominatedSeats = new Set(game?.nominatedSeats || []);
+
+  const currentIds = new Set(room.players.map((p) => p.id));
+  for (const [id, card] of cardsById.entries()) {
+    if (!currentIds.has(id)) {
+      if (card.lastRelayUrl) URL.revokeObjectURL(card.lastRelayUrl);
+      card.root.remove();
+      cardsById.delete(id);
+    }
+  }
+
+  els.stageGrid.dataset.count = String(Math.min(12, Math.max(1, room.players.length)));
+
+  if (state.pinnedPlayerId && !currentIds.has(state.pinnedPlayerId)) {
+    state.pinnedPlayerId = null;
+  }
+
+  const orderedPlayers = [...room.players].sort((a, b) => {
+    if (a.id === state.pinnedPlayerId) return -1;
+    if (b.id === state.pinnedPlayerId) return 1;
+    return a.seat - b.seat;
+  });
+
+  for (const player of orderedPlayers) {
+    let card = cardsById.get(player.id);
+    if (!card) {
+      card = createCardElements(player);
+      cardsById.set(player.id, card);
+    }
+    els.stageGrid.appendChild(card.root);
+
+    const isMe = player.id === state.playerId;
+    const isBot = Boolean(player.isBot);
+    const elim = game?.active ? game.eliminatedInfo?.[player.id] : null;
+    const isElimLocked = Boolean(elim && elim.fullyMuted);
+    const isNightHidden = Boolean(gameRunning && policy?.nightMode && !isElimLocked);
+    const isCurrentSpeaker = Boolean(gameRunning && game.currentSpeakerId === player.id);
+    const isForcedMuted = Boolean(policy && policy.forcedMutedIds.includes(player.id));
+    const isForcedCamHidden = Boolean(policy && policy.forcedCamHiddenIds.includes(player.id));
+    const revealed = game?.revealedRoles?.[player.id] || null;
+
+    card.root.draggable = reorderAllowed;
+    card.root.classList.toggle('is-draggable', reorderAllowed);
+    card.root.classList.toggle('is-swap-selected', state.swapSourceId === player.id);
+    card.root.classList.toggle('is-offline', !player.connected && !isBot);
+    card.root.classList.toggle('is-pinned', state.pinnedPlayerId === player.id);
+    card.root.classList.toggle('is-active-speaker', isCurrentSpeaker);
+    card.root.classList.toggle('is-night-hidden', isNightHidden);
+    card.root.classList.toggle('is-eliminated', isElimLocked);
+
+    if (isElimLocked) {
+      card.elimStamp.textContent = elim.reason === 'night' ? 'УБИТ' : 'ВЫБЫЛ';
+    }
+
+    if (!player.connected || isForcedMuted || (isMe ? !media.micOn : !player.micOn)) {
+      card.root.classList.remove('is-speaking');
+    }
+
+    card.seatPill.textContent = String(player.seat);
+    card.hostPill.classList.toggle('hidden', !player.isHost);
+    card.botPill.classList.toggle('hidden', !isBot);
+    card.speakerPill.classList.toggle('hidden', !isCurrentSpeaker);
+    card.nominatedPill.classList.toggle(
+      'hidden',
+      !(gameRunning && nominatedSeats.has(player.seat) && !isElimLocked)
+    );
+    if (revealed) {
+      card.rolePill.textContent = revealed.label;
+      card.rolePill.classList.remove('hidden');
+    } else {
+      card.rolePill.classList.add('hidden');
+    }
+    card.readyPill.classList.toggle('hidden', !player.ready || gameRunning);
+    card.swapBtn.classList.toggle('hidden', !reorderAllowed);
+
+    card.nameText.textContent = isMe ? `${player.name} (вы)` : player.name;
+    card.avatarCircle.textContent = isBot ? '🤖' : (player.name[0] || '?').toUpperCase();
+
+    if (!isMe) {
+      if (card.makeHostBtn) card.makeHostBtn.classList.toggle('hidden', !amHost || isBot);
+      if (card.kickBtn) card.kickBtn.classList.toggle('hidden', !amHost);
+
+      if (!isBot) {
+        const peer = peers.get(player.id);
+        syncRemoteCardVideo(player.id);
+        const effMic = Boolean(player.micOn && !isForcedMuted);
+        const effCam = Boolean(player.camOn && !isForcedCamHidden);
+        card.micBadge.textContent = effMic ? '🎙️' : '🔇';
+        card.micBadge.classList.toggle('is-muted', !effMic);
+        card.camBadge.textContent = effCam ? '📹' : '📷✕';
+        card.camBadge.classList.toggle('is-muted', !effCam);
+        if (peer) updatePeerCardRtcBadge(player.id, peer.rtcState, peer.iceRestartCount, peer.relayActive);
+      }
+    }
+  }
+
+  renderGameUI(room);
+  updateDockControls();
+  syncPeersWithRoom(room);
+
+  const shouldStickBottom =
+    els.chatMessages.scrollHeight - els.chatMessages.scrollTop - els.chatMessages.clientHeight < 44;
+  els.chatMessages.innerHTML = '';
+  for (const msg of room.messages) {
+    const item = document.createElement('div');
+    item.className = `msg-item${msg.type === 'system' ? ' msg-system' : ''}`;
+
+    if (msg.ts) {
+      const timeSpan = document.createElement('span');
+      timeSpan.className = 'msg-time';
+      const d = new Date(msg.ts);
+      timeSpan.textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      item.appendChild(timeSpan);
+    }
+
+    if (msg.type === 'system') {
+      const span = document.createElement('span');
+      span.textContent = msg.text;
+      item.appendChild(span);
+    } else {
+      const author = document.createElement('span');
+      author.className = 'msg-author';
+      author.textContent = `${msg.isHost ? '👑 ' : ''}${msg.author}:`;
+      const body = document.createElement('span');
+      body.textContent = msg.text;
+      item.append(author, body);
+    }
+    els.chatMessages.appendChild(item);
+  }
+  if (shouldStickBottom) {
+    els.chatMessages.scrollTop = els.chatMessages.scrollHeight;
+  }
+
+  const msgCount = room.messages.length;
+  if (state.mobileTab === 'chat' || window.innerWidth > 960) {
+    state.unreadChatCount = 0;
+    state.lastSeenMsgCount = msgCount;
+  } else if (msgCount > state.lastSeenMsgCount) {
+    const diff = msgCount - state.lastSeenMsgCount;
+    state.unreadChatCount += diff;
+    state.lastSeenMsgCount = msgCount;
+  }
+  if (state.unreadChatCount > 0) {
+    els.chatUnreadBadge.textContent = state.unreadChatCount > 9 ? '9+' : String(state.unreadChatCount);
+    els.chatUnreadBadge.classList.remove('hidden');
+  } else {
+    els.chatUnreadBadge.classList.add('hidden');
+  }
+}
+
+function applyRoomSnapshot(nextRoom, nextVersion = null) {
+  if (!nextRoom) return;
+  const ver = Number(nextVersion ?? nextRoom.version ?? 0);
+  if (ver && state.roomVersion && ver < state.roomVersion) return;
+  if (ver) state.roomVersion = ver;
+  state.room = nextRoom;
+
+  // Fallback TTS if a bot-speech WS event was missed during HTTP sync poll
+  const g = nextRoom.game;
+  if (g && g.active && g.lastBotSpeechId && g.lastBotSpeechId > state.lastSpokenSpeechId && !g.paused) {
+    handleBotSpeechEvent({
+      speechId: g.lastBotSpeechId,
+      text: g.lastBotText,
+      audioUrl: g.lastBotAudioUrl || null,
+      sound: 'phase',
+    });
+  }
+
+  renderRoom();
+}
+
+function disconnectRealtime() {
+  if (state.wsPingTimer) {
+    clearInterval(state.wsPingTimer);
+    state.wsPingTimer = null;
+  }
+  if (state.wsReconnectTimer) {
+    clearTimeout(state.wsReconnectTimer);
+    state.wsReconnectTimer = null;
+  }
+  if (state.syncPollTimer) {
+    clearInterval(state.syncPollTimer);
+    state.syncPollTimer = null;
+  }
+  if (state.ws) {
+    try {
+      state.ws.onclose = null;
+      state.ws.onerror = null;
+      state.ws.close();
+    } catch {}
+    state.ws = null;
+  }
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  state.relayDemandCount = 0;
+  state.lastRelaySubKey = '';
+  stopRelayAudioSender();
+  stopRelayVideoSender();
+}
+
+function startSyncPollLoop() {
+  if (state.syncPollTimer) return;
+  state.syncPollTimer = setInterval(async () => {
+    if (!state.code || !state.playerId || !state.token) return;
+    try {
+      const res = await api(
+        `/api/rooms/${encodeURIComponent(state.code)}?sinceVersion=${encodeURIComponent(state.roomVersion)}&playerId=${encodeURIComponent(state.playerId)}&token=${encodeURIComponent(state.token)}`
+      );
+      if (res && !res.unchanged && res.room) {
+        applyRoomSnapshot(res.room, res.version);
+      }
+    } catch {
+      // ignore transient poll failure
+    }
+  }, 2500);
+}
+
+function connectEvents() {
+  if (state.eventSource) {
+    state.eventSource.close();
+  }
+  const url = `/api/rooms/${encodeURIComponent(state.code)}/events?playerId=${encodeURIComponent(state.playerId)}&token=${encodeURIComponent(state.token)}`;
+  const es = new EventSource(url);
+  state.eventSource = es;
+
+  es.onopen = () => {
+    els.connectionBadge.textContent = '● Подключено';
+  };
+
+  es.addEventListener('state', (ev) => {
+    const parsed = JSON.parse(ev.data);
+    applyRoomSnapshot(parsed, parsed.version);
+  });
+
+  es.addEventListener('signal', (ev) => {
+    const payload = JSON.parse(ev.data || '{}');
+    handleIncomingSignal(payload);
+  });
+
+  es.addEventListener('bot-speech', (ev) => {
+    const payload = JSON.parse(ev.data || '{}');
+    handleBotSpeechEvent(payload);
+  });
+
+  es.addEventListener('kicked', (ev) => {
+    const data = JSON.parse(ev.data || '{}');
+    exitRoomLocal();
+    showLandingError(`Вы были отключены от комнаты (${data.reason || 'выход'}).`);
+  });
+
+  es.onerror = () => {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      els.connectionBadge.textContent = '◌ Переподключение...';
+    }
+  };
+}
+
+function connectWebSocket() {
+  if (!state.code || !state.playerId || !state.token) return Promise.resolve();
+
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${proto}//${window.location.host}/ws?code=${encodeURIComponent(state.code)}&playerId=${encodeURIComponent(state.playerId)}&token=${encodeURIComponent(state.token)}`;
+
+  if (state.ws) {
+    try {
+      state.ws.onclose = null;
+      state.ws.close();
+    } catch {}
+    state.ws = null;
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const fallbackTimer = setTimeout(() => {
+      if (!state.eventSource) connectEvents();
+      finish();
+    }, 1800);
+
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    state.ws = ws;
+    state.lastWsActivity = Date.now();
+    let openedOnce = false;
+
+    ws.onopen = () => {
+      openedOnce = true;
+      state.lastWsActivity = Date.now();
+      state.lastRelaySubKey = '';
+      els.connectionBadge.textContent = '● Подключено';
+      updateRelaySubscriptions();
+      syncRelaySenders();
+    };
+
+    ws.onmessage = (ev) => {
+      state.lastWsActivity = Date.now();
+      if (typeof ev.data !== 'string') {
+        handleRelayBinaryFrame(ev.data);
+        return;
+      }
+
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'state') {
+        clearTimeout(fallbackTimer);
+        applyRoomSnapshot(msg.room, msg.version);
+        finish();
+      } else if (msg.type === 'signal') {
+        handleIncomingSignal(msg);
+      } else if (msg.type === 'bot-speech') {
+        handleBotSpeechEvent(msg);
+      } else if (msg.type === 'relay-demand') {
+        state.relayDemandCount = Number(msg.count || 0);
+        syncRelaySenders();
+      } else if (msg.type === 'kicked') {
+        clearTimeout(fallbackTimer);
+        finish();
+        exitRoomLocal();
+        showLandingError(`Вы были отключены от комнаты (${msg.reason || 'выход'}).`);
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (state.ws !== ws || !state.code) return;
+      els.connectionBadge.textContent = '◌ Переподключение...';
+      stopRelayAudioSender();
+      stopRelayVideoSender();
+      if (!openedOnce && !state.eventSource) {
+        connectEvents();
+      }
+      clearTimeout(fallbackTimer);
+      finish();
+      if (!state.wsReconnectTimer) {
+        state.wsReconnectTimer = setTimeout(() => {
+          state.wsReconnectTimer = null;
+          if (state.code) connectWebSocket();
+        }, 1200);
+      }
+    };
+
+    ws.onclose = scheduleReconnect;
+    ws.onerror = () => {
+      try { ws.close(); } catch {}
+    };
+
+    if (!state.wsPingTimer) {
+      state.wsPingTimer = setInterval(() => {
+        if (!state.ws || !state.code) return;
+        if (state.ws.readyState === WebSocket.OPEN) {
+          if (Date.now() - state.lastWsActivity > 24000) {
+            try { state.ws.close(); } catch {}
+            return;
+          }
+          try { state.ws.send(JSON.stringify({ type: 'ping' })); } catch {}
+        }
+      }, 10000);
+    }
+  });
+}
+
+async function enterRoom(data, { autoEnableMic = false } = {}) {
+  state.code = data.code;
+  state.playerId = data.playerId;
+  state.token = data.token;
+  state.roomVersion = Number(data.room?.version || 0);
+  state.room = data.room;
+  state.lastSpokenSpeechId = Number(data.room?.game?.lastBotSpeechId || 0);
+  state.roleBlurred = false;
+  state.swapSourceId = null;
+  state.dragSourceId = null;
+  state.lastActionBarSig = '';
+  saveSession();
+
+  await loadIceConfig();
+
+  const nextUrl = `/?room=${encodeURIComponent(data.code)}`;
+  if (window.location.search !== nextUrl) {
+    window.history.replaceState(null, '', nextUrl);
+  }
+
+  await connectWebSocket();
+  startSyncPollLoop();
+  startPhaseTimerLoop();
+  renderRoom();
+  startVadLoop();
+  startMeshWatchdog();
+  refreshDeviceLists();
+
+  if (autoEnableMic && !media.forcedMuted) {
+    await enableMic({ silentIfDenied: true });
+  }
+}
+
+function exitRoomLocal() {
+  disconnectRealtime();
+  stopPhaseTimerLoop();
+  stopMeshWatchdog();
+  stopVadLoop();
+  closeAllPeers();
+  stopLocalMedia();
+  stopBotVoicePlayback();
+
+  for (const card of cardsById.values()) {
+    if (card.lastRelayUrl) URL.revokeObjectURL(card.lastRelayUrl);
+    card.root.remove();
+  }
+  cardsById.clear();
+
+  state.code = null;
+  state.playerId = null;
+  state.token = null;
+  state.room = null;
+  state.roomVersion = 0;
+  state.pinnedPlayerId = null;
+  state.lastSeenMsgCount = 0;
+  state.unreadChatCount = 0;
+  state.lastSpokenSpeechId = 0;
+  state.roleBlurred = false;
+  state.swapSourceId = null;
+  state.dragSourceId = null;
+  state.lastActionBarSig = '';
+  setMobileTab('stage');
+  saveSession();
+
+  els.botBanner.classList.add('hidden');
+  els.gameActionBar.classList.add('hidden');
+  els.roleSecretCard.classList.add('hidden');
+  els.cornerRoleWidget.classList.add('hidden');
+  els.roleRevealModal.classList.add('hidden');
+  els.myRolePillBtn.classList.add('hidden');
+  els.devicePopover.classList.add('hidden');
+  els.audioUnlockBanner.classList.add('hidden');
+  els.roomView.classList.add('hidden');
+  els.landingShell.classList.remove('hidden');
+  setInviteLandingMode('');
+  window.history.replaceState(null, '', '/');
+}
+
+function setMobileTab(tabName) {
+  state.mobileTab = tabName === 'chat' ? 'chat' : 'stage';
+  els.roomView.dataset.mobileTab = state.mobileTab;
+  els.mobileTabStageBtn.classList.toggle('is-active', state.mobileTab === 'stage');
+  els.mobileTabChatBtn.classList.toggle('is-active', state.mobileTab === 'chat');
+  if (state.mobileTab === 'chat') {
+    state.unreadChatCount = 0;
+    state.lastSeenMsgCount = state.room ? state.room.messages.length : 0;
+    els.chatUnreadBadge.classList.add('hidden');
+    els.chatMessages.scrollTop = els.chatMessages.scrollHeight;
+  }
+}
+
+function setInviteLandingMode(roomCode) {
+  const cleanCode = String(roomCode || '').trim().toUpperCase();
+  state.isInviteMode = Boolean(cleanCode);
+  els.landingView.classList.toggle('is-invite-mode', state.isInviteMode);
+  if (state.isInviteMode) {
+    els.roomCodeInput.value = cleanCode;
+    els.inviteCodeBadge.textContent = cleanCode;
+    els.inviteBanner.classList.remove('hidden');
+    els.joinRoomBtn.className = 'btn btn-primary btn-lg';
+    els.joinRoomBtn.textContent = '🎙️ Войти в комнату';
+  } else {
+    els.roomCodeInput.value = '';
+    els.inviteBanner.classList.add('hidden');
+    els.joinRoomBtn.className = 'btn btn-secondary';
+    els.joinRoomBtn.textContent = 'Войти';
+  }
+}
+
+async function runHostAction(type, extra = {}) {
+  try {
+    await api(`/api/rooms/${encodeURIComponent(state.code)}/host-action`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: state.playerId,
+        token: state.token,
+        type,
+        ...extra,
+      }),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+// ---------- Settings Panel Navigation ----------
+function setSettingsTab(tabName) {
+  state.activeSettingsTab = tabName;
+  for (const btn of els.settingsTabs) {
+    btn.classList.toggle('is-active', btn.dataset.tab === tabName);
+  }
+  for (const pane of els.settingsPanes) {
+    pane.classList.toggle('hidden', pane.dataset.pane !== tabName);
+  }
+}
+
+function openSettingsPopover(tabName = null) {
+  const wasHidden = els.devicePopover.classList.contains('hidden');
+  if (tabName) {
+    if (!wasHidden && state.activeSettingsTab === tabName) {
+      closeSettingsPopover();
+      return;
+    }
+    setSettingsTab(tabName);
+  } else if (!wasHidden) {
+    closeSettingsPopover();
+    return;
+  }
+  els.devicePopover.classList.remove('hidden');
+  refreshDeviceLists();
+  syncCameraPreviewUI();
+}
+
+function closeSettingsPopover() {
+  els.devicePopover.classList.add('hidden');
+  stopMicLoopback();
+  stopCameraPreview();
+}
+
+// ---------- UI Event Bindings ----------
+els.createRoomBtn.addEventListener('click', async () => {
+  showLandingError('');
+  const name = els.playerNameInput.value.trim();
+  if (!name) {
+    showLandingError('Сначала введите ваше имя.');
+    els.playerNameInput.focus();
+    return;
+  }
+  ensureAudioContext();
+  els.createRoomBtn.disabled = true;
+  try {
+    const data = await api('/api/rooms', {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        maxPlayers: Number(els.maxPlayersSelect.value),
+      }),
+    });
+    await enterRoom(data, { autoEnableMic: true });
+    showToast(`Комната ${data.code} создана! Вы — хост.`);
+  } catch (err) {
+    showLandingError(err.message);
+  } finally {
+    els.createRoomBtn.disabled = false;
+  }
+});
+
+els.joinRoomBtn.addEventListener('click', async () => {
+  showLandingError('');
+  const name = els.playerNameInput.value.trim();
+  const code = els.roomCodeInput.value.trim().toUpperCase();
+  if (!name) {
+    showLandingError('Сначала введите ваше имя.');
+    els.playerNameInput.focus();
+    return;
+  }
+  if (!code) {
+    showLandingError('Введите код комнаты.');
+    els.roomCodeInput.focus();
+    return;
+  }
+  ensureAudioContext();
+  els.joinRoomBtn.disabled = true;
+  try {
+    const data = await api(`/api/rooms/${encodeURIComponent(code)}/join`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    await enterRoom(data, { autoEnableMic: true });
+    showToast(`Вы вошли в комнату ${data.code}`);
+  } catch (err) {
+    showLandingError(err.message);
+  } finally {
+    els.joinRoomBtn.disabled = false;
+  }
+});
+
+els.playerNameInput.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Enter') return;
+  ev.preventDefault();
+  if (state.isInviteMode) {
+    els.joinRoomBtn.click();
+  } else if (els.roomCodeInput.value.trim()) {
+    els.joinRoomBtn.click();
+  } else {
+    els.createRoomBtn.click();
+  }
+});
+
+els.roomCodeInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    els.joinRoomBtn.click();
+  }
+});
+
+async function copyInviteLink() {
+  if (!state.code) return;
+  const url = getInviteUrl(state.code);
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast('Ссылка-приглашение скопирована!');
+  } catch {
+    prompt('Скопируйте ссылку для друзей:', url);
+  }
+}
+
+els.copyLinkBtn.addEventListener('click', copyInviteLink);
+els.sidebarCopyBtn.addEventListener('click', copyInviteLink);
+
+els.leaveRoomBtn.addEventListener('click', async () => {
+  if (state.code && state.playerId && state.token) {
+    try {
+      await api(`/api/rooms/${encodeURIComponent(state.code)}/leave`, {
+        method: 'POST',
+        body: JSON.stringify({ playerId: state.playerId, token: state.token }),
+      });
+    } catch {
+      // ignore on leave
+    }
+  }
+  exitRoomLocal();
+});
+
+els.micToggleBtn.addEventListener('click', toggleMic);
+els.camToggleBtn.addEventListener('click', toggleCamera);
+els.deafenToggleBtn.addEventListener('click', toggleDeafen);
+
+els.readyToggleBtn.addEventListener('click', async () => {
+  try {
+    await api(`/api/rooms/${encodeURIComponent(state.code)}/ready`, {
+      method: 'POST',
+      body: JSON.stringify({ playerId: state.playerId, token: state.token }),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+els.dockSettingsBtn.addEventListener('click', () => openSettingsPopover());
+els.mobileTabStageBtn.addEventListener('click', () => setMobileTab('stage'));
+els.mobileTabChatBtn.addEventListener('click', () => setMobileTab('chat'));
+els.micMenuBtn.addEventListener('click', () => openSettingsPopover('mic'));
+els.speakerMenuBtn.addEventListener('click', () => openSettingsPopover('speaker'));
+els.camMenuBtn.addEventListener('click', () => openSettingsPopover('cam'));
+els.closeDevicePopoverBtn.addEventListener('click', closeSettingsPopover);
+
+for (const tabBtn of els.settingsTabs) {
+  tabBtn.addEventListener('click', () => setSettingsTab(tabBtn.dataset.tab));
+}
+
+els.refreshDevicesBtn.addEventListener('click', refreshDeviceLists);
+els.refreshSpeakersBtn.addEventListener('click', refreshDeviceLists);
+els.refreshCamsBtn.addEventListener('click', refreshDeviceLists);
+
+els.grantMediaPermBtn.addEventListener('click', async () => {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  try {
+    const tmp = await navigator.mediaDevices.getUserMedia({ audio: true, video: true }).catch(
+      () => navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+    );
+    tmp.getTracks().forEach((t) => t.stop());
+    await refreshDeviceLists();
+    showToast('Список устройств обновлён');
+  } catch {
+    showToast('Разрешите доступ к микрофону или камере в браузере.');
+  }
+});
+
+els.micDeviceSelect.addEventListener('change', async () => {
+  media.selectedMicId = els.micDeviceSelect.value;
+  saveMediaPrefs();
+  if (media.micOn || media.audioTrack) {
+    await enableMic({ silentIfDenied: false, forceNewTrack: true });
+    showToast('Микрофон переключён');
+  }
+});
+
+async function handleAudioProcessingToggle() {
+  media.echoCancellation = els.echoCancelToggle.checked;
+  media.noiseSuppression = els.noiseSuppressToggle.checked;
+  media.autoGainControl = els.autoGainToggle.checked;
+  saveMediaPrefs();
+  if (media.micOn || media.audioTrack) {
+    await enableMic({ silentIfDenied: true, forceNewTrack: true });
+  }
+}
+
+els.echoCancelToggle.addEventListener('change', handleAudioProcessingToggle);
+els.noiseSuppressToggle.addEventListener('change', handleAudioProcessingToggle);
+els.autoGainToggle.addEventListener('change', handleAudioProcessingToggle);
+els.micLoopbackBtn.addEventListener('click', toggleMicLoopback);
+
+els.speakerDeviceSelect.addEventListener('change', async () => {
+  media.selectedSpeakerId = els.speakerDeviceSelect.value;
+  saveMediaPrefs();
+  await applySpeakerSettingsToAll();
+  showToast('Устройство вывода звука изменено');
+});
+
+els.masterVolumeRange.addEventListener('input', () => {
+  media.masterVolume = Number(els.masterVolumeRange.value);
+  els.masterVolumeValue.textContent = `${media.masterVolume}%`;
+  saveMediaPrefs();
+  applySpeakerSettingsToAll();
+});
+
+els.testSpeakerBtn.addEventListener('click', playSpeakerTestChime);
+
+els.camDeviceSelect.addEventListener('change', async () => {
+  media.selectedCamId = els.camDeviceSelect.value;
+  saveMediaPrefs();
+  if (media.camOn) {
+    await enableCamera({ forceNewTrack: true });
+    showToast('Камера переключена');
+  } else if (media.previewStream) {
+    await startCameraPreview();
+  }
+});
+
+async function handleVideoQualityChange() {
+  media.videoQuality = els.videoQualitySelect.value;
+  media.videoFps = els.videoFpsSelect.value;
+  saveMediaPrefs();
+  if (media.camOn) {
+    await enableCamera({ forceNewTrack: true });
+    showToast('Параметры видео применены');
+  } else if (media.previewStream) {
+    await startCameraPreview();
+  }
+}
+
+els.videoQualitySelect.addEventListener('change', handleVideoQualityChange);
+els.videoFpsSelect.addEventListener('change', handleVideoQualityChange);
+
+els.mirrorSelfToggle.addEventListener('change', () => {
+  media.mirrorSelf = els.mirrorSelfToggle.checked;
+  saveMediaPrefs();
+  updateDockControls();
+});
+
+els.previewCamBtn.addEventListener('click', () => {
+  if (media.previewStream) {
+    stopCameraPreview();
+  } else {
+    startCameraPreview();
+  }
+});
+
+els.audioUnlockBtn.addEventListener('click', unlockAllRemoteAudio);
+document.addEventListener('pointerdown', () => {
+  if (!state.room) return;
+  if (media.audioCtx && media.audioCtx.state === 'suspended') {
+    media.audioCtx.resume().catch(() => {});
+  }
+  if (!els.audioUnlockBanner.classList.contains('hidden')) {
+    unlockAllRemoteAudio();
+  }
+});
+
+els.toggleLockBtn.addEventListener('click', () => runHostAction('toggle-lock'));
+els.hostMaxPlayersSelect.addEventListener('change', () => {
+  runHostAction('set-max-players', { maxPlayers: Number(els.hostMaxPlayersSelect.value) });
+});
+
+function pushHostGameSettings() {
+  const mafiaVal = els.hostMafiaCountSelect.value === 'auto' ? 'auto' : Number(els.hostMafiaCountSelect.value);
+  runGameAction('settings', {
+    settings: {
+      mafiaCount: mafiaVal,
+      enableSheriff: els.hostSheriffToggle.checked,
+      enableDoctor: els.hostDoctorToggle.checked,
+    },
+  });
+}
+
+els.hostMafiaCountSelect.addEventListener('change', pushHostGameSettings);
+els.hostSheriffToggle.addEventListener('change', pushHostGameSettings);
+els.hostDoctorToggle.addEventListener('change', pushHostGameSettings);
+
+els.addBotBtn.addEventListener('click', () => runHostAction('add-bot'));
+els.removeBotBtn.addEventListener('click', () => runHostAction('remove-bot'));
+
+els.startGameBtn.addEventListener('click', () => {
+  ensureAudioContext();
+  runGameAction('start');
+});
+els.pauseGameBtn.addEventListener('click', () => runGameAction('pause'));
+els.skipPhaseBtn.addEventListener('click', () => runGameAction('skip'));
+els.stopGameBtn.addEventListener('click', () => runGameAction('stop'));
+els.toggleBotModeBtn.addEventListener('click', () => runGameAction('toggle-bot-control'));
+els.acceptRoleBtn.addEventListener('click', () => runGameAction('accept-role'));
+
+els.botVoiceToggleBtn.addEventListener('click', () => {
+  state.botVoiceEnabled = !state.botVoiceEnabled;
+  saveMediaPrefs();
+  updateBotVoiceButtonUI();
+  if (!state.botVoiceEnabled) {
+    stopBotVoicePlayback();
+  }
+  showToast(state.botVoiceEnabled ? 'Озвучка бота-ведущего включена' : 'Озвучка бота-ведущего отключена');
+});
+
+function toggleRoleVisibility() {
+  state.roleBlurred = !state.roleBlurred;
+  renderRoleSecretCard(state.room?.game);
+  renderCornerRoleWidget(state.room?.game);
+}
+
+els.myRolePillBtn.addEventListener('click', toggleRoleVisibility);
+els.toggleRoleBlurBtn.addEventListener('click', toggleRoleVisibility);
+els.cornerRoleToggleBtn.addEventListener('click', toggleRoleVisibility);
+
+els.mafiaChatForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const text = els.mafiaChatInput.value.trim();
+  if (!text) return;
+  els.mafiaChatInput.value = '';
+  try {
+    await api(`/api/rooms/${encodeURIComponent(state.code)}/mafia-chat`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: state.playerId,
+        token: state.token,
+        text,
+      }),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+els.chatForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const text = els.chatInput.value.trim();
+  if (!text) return;
+  els.chatInput.value = '';
+  try {
+    await api(`/api/rooms/${encodeURIComponent(state.code)}/chat`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: state.playerId,
+        token: state.token,
+        text,
+      }),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  navigator.mediaDevices.addEventListener('devicechange', refreshDeviceLists);
+}
+
+// Boot: apply saved prefs, check ?room=CODE (or server auto-invite) and saved session
+(async function init() {
+  applyPrefsToSettingsUI();
+
+  const params = new URLSearchParams(window.location.search);
+  let queryRoom = (params.get('room') || window.__AUTO_INVITE_ROOM__ || '').trim().toUpperCase();
+
+  if (!queryRoom && !params.has('host')) {
+    try {
+      const res = await api('/api/active-invite');
+      if (res.roomCode) {
+        queryRoom = String(res.roomCode).trim().toUpperCase();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (queryRoom) {
+    setInviteLandingMode(queryRoom);
+    els.playerNameInput.focus();
+  } else {
+    setInviteLandingMode('');
+  }
+
+  const saved = loadSession();
+  if (saved && saved.code && (!queryRoom || queryRoom === saved.code)) {
+    try {
+      const data = await api(`/api/rooms/${encodeURIComponent(saved.code)}/join`, {
+        method: 'POST',
+        body: JSON.stringify({
+          playerId: saved.playerId,
+          token: saved.token,
+        }),
+      });
+      await enterRoom(data, { autoEnableMic: false });
+      return;
+    } catch {
+      saveSession();
+    }
+  }
+})();
