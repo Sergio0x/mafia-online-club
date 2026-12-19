@@ -1391,6 +1391,7 @@ class MafiaGameEngine {
       if (deadPlayer) {
         deadPlayer.micOn = false;
         deadPlayer.camOn = false;
+        deadPlayer.screenOn = false;
       }
     }
     this.state.currentSpeakerId = null;

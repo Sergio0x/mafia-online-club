@@ -270,6 +270,7 @@ function getRoomPublicState(room, viewerId = null) {
       ready: p.ready,
       micOn: Boolean(p.micOn),
       camOn: Boolean(p.camOn),
+      screenOn: Boolean(p.screenOn),
       connected: isPlayerConnected(p),
       joinedAt: p.joinedAt,
     }));
@@ -940,8 +941,14 @@ const server = http.createServer(async (req, res) => {
         player.lastSeen = Date.now();
         if (typeof body.micOn === 'boolean') player.micOn = body.micOn;
         if (typeof body.camOn === 'boolean') player.camOn = body.camOn;
+        if (typeof body.screenOn === 'boolean') player.screenOn = body.screenOn;
         broadcastRoom(room);
-        return sendJson(res, 200, { ok: true, micOn: player.micOn, camOn: player.camOn });
+        return sendJson(res, 200, {
+          ok: true,
+          micOn: player.micOn,
+          camOn: player.camOn,
+          screenOn: Boolean(player.screenOn),
+        });
       } catch {
         return sendJson(res, 400, { error: 'Ошибка обновления медиа-статуса.' });
       }
