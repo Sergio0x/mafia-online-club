@@ -579,10 +579,7 @@ function serveStatic(req, res, url) {
     const ext = path.extname(resolved).toLowerCase();
     if (ext === '.html') {
       let html = data.toString('utf8');
-      let targetRoom = (url.searchParams.get('room') || '').trim().toUpperCase();
-      if (!targetRoom && !url.searchParams.has('host') && !isLocalRequest(req)) {
-        targetRoom = getLatestOpenRoomCode() || '';
-      }
+      const targetRoom = (url.searchParams.get('room') || '').trim().toUpperCase();
       if (/^[A-Z0-9]{4,10}$/.test(targetRoom)) {
         const inject = `<script>window.__AUTO_INVITE_ROOM__=${JSON.stringify(targetRoom)};</script>`;
         html = html.replace('</head>', `  ${inject}\n</head>`);
