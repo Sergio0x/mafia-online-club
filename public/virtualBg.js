@@ -12,7 +12,6 @@
   let segmenter = null;
   let segmenterPromise = null;
   let segmenterLabels = [];
-  let singleMaskInvertCalibrated = null; // null | boolean (auto-calibrated via categoryMask!)
 
   // Текущая активная сессия обработки
   let active = false;
@@ -101,10 +100,9 @@
             },
             runningMode: 'VIDEO',
             outputConfidenceMasks: true,
-            outputCategoryMask: true,
+            outputCategoryMask: false,
           });
           segmenter = inst;
-          singleMaskInvertCalibrated = null;
           try {
             segmenterLabels = typeof inst.getLabels === 'function' ? inst.getLabels() || [] : [];
           } catch {
@@ -130,58 +128,28 @@
     const masks = result?.confidenceMasks;
     if (!masks || masks.length === 0) return null;
 
-    let maskObj = null;
-    let invert = false;
-
     if (masks.length >= 2) {
       const personIdx = segmenterLabels.findIndex((l) => /person|selfie|foreground/i.test(String(l)));
-      if (personIdx >= 0 && masks[personIdx]) {
-        maskObj = masks[personIdx];
-      } else {
-        // Стандарт MediaPipe binary selfie_segmenter: [0]=background, [1]=person
-        maskObj = masks[1];
-      }
-      const floatData = maskObj.getAsFloat32Array();
-      return { width: maskObj.width, height: maskObj.height, floatData, invert: false };
+      const maskObj = personIdx >= 0 && masks[personIdx] ? masks[personIdx] : masks[1];
+      return {
+        width: maskObj.width,
+        height: maskObj.height,
+        floatData: maskObj.getAsFloat32Array(),
+        invert: false,
+      };
     }
 
-    // Одноканальная маска: самокалибруемся по categoryMask (0 = фон, 1 = человек по спеке MediaPipe)
-    maskObj = masks[0];
-    const floatData = maskObj.getAsFloat32Array();
-
-    if (singleMaskInvertCalibrated === null && result.categoryMask) {
-      try {
-        const cat = result.categoryMask.getAsUint8Array();
-        let sumBg = 0;
-        let cntBg = 0;
-        let sumFg = 0;
-        let cntFg = 0;
-        const step = Math.max(1, Math.floor(cat.length / 2000));
-        for (let i = 0; i < cat.length; i += step) {
-          if (cat[i] === 0) {
-            sumBg += floatData[i];
-            cntBg += 1;
-          } else {
-            sumFg += floatData[i];
-            cntFg += 1;
-          }
-        }
-        if (cntBg >= 20 && cntFg >= 20) {
-          singleMaskInvertCalibrated = sumBg / cntBg > sumFg / cntFg;
-        }
-      } catch {
-        // ignore categoryMask calibration error
-      }
-    }
-
-    if (singleMaskInvertCalibrated !== null) {
-      invert = singleMaskInvertCalibrated;
-    } else {
-      const lbl = String(segmenterLabels[0] || '');
-      invert = /background/i.test(lbl);
-    }
-
-    return { width: maskObj.width, height: maskObj.height, floatData, invert };
+    // В моделях selfie_segmenter_landscape.tflite / selfie_segmenter.tflite
+    // 1 канал (label="selfie"): 1.0 = человек, 0.0 = фон.
+    const maskObj = masks[0];
+    const lbl = String(segmenterLabels[0] || '');
+    const invert = /background/i.test(lbl);
+    return {
+      width: maskObj.width,
+      height: maskObj.height,
+      floatData: maskObj.getAsFloat32Array(),
+      invert,
+    };
   }
 
   function smoothstep(edge0, edge1, x) {
@@ -282,8 +250,8 @@
               const len = mw * mh;
               for (let i = 0; i < len; i++) {
                 const rawP = invert ? 1 - floatData[i] : floatData[i];
-                const shaped = smoothstep(0.26, 0.72, rawP);
-                const blended = prevAlpha[i] * 0.24 + shaped * 0.76;
+                const shaped = smoothstep(0.32, 0.74, rawP);
+                const blended = prevAlpha[i] * 0.22 + shaped * 0.78;
                 prevAlpha[i] = blended;
                 const p4 = i * 4;
                 pixels[p4] = 255;
