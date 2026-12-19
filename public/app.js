@@ -79,6 +79,7 @@ function loadMediaPrefs() {
     screenQuality: '1440',
     screenFps: '30',
     mirrorSelf: true,
+    videoCover: false,
     botVoiceEnabled: true,
     bgMode: 'none',
   };
@@ -164,7 +165,9 @@ const media = {
   screenQuality: String(initialPrefs.screenQuality || '1440'),
   screenFps: String(initialPrefs.screenFps || '30'),
   mirrorSelf: initialPrefs.mirrorSelf !== false,
+  videoCover: Boolean(initialPrefs.videoCover),
   bgMode: String(initialPrefs.bgMode || 'none'),
+  bgSelectionSeq: 0,
   customBgDataUrl: loadCustomBgDataUrl(),
   audioTrack: null,
   rawVideoTrack: null,
@@ -291,6 +294,7 @@ const els = {
   screenQualitySelect: document.getElementById('screenQualitySelect'),
   screenFpsSelect: document.getElementById('screenFpsSelect'),
   mirrorSelfToggle: document.getElementById('mirrorSelfToggle'),
+  videoCoverToggle: document.getElementById('videoCoverToggle'),
   bgPickerGrid: document.getElementById('bgPickerGrid'),
   bgStatusText: document.getElementById('bgStatusText'),
   customBgTileBtn: document.getElementById('customBgTileBtn'),
@@ -352,6 +356,7 @@ function saveMediaPrefs() {
         screenQuality: media.screenQuality,
         screenFps: media.screenFps,
         mirrorSelf: media.mirrorSelf,
+        videoCover: media.videoCover,
         botVoiceEnabled: state.botVoiceEnabled,
         bgMode: media.bgMode,
       })
@@ -420,6 +425,8 @@ function applyPrefsToSettingsUI() {
     els.screenSplitBtn.classList.toggle('hidden', !canShare);
   }
   els.mirrorSelfToggle.checked = media.mirrorSelf;
+  if (els.videoCoverToggle) els.videoCoverToggle.checked = media.videoCover;
+  if (els.stageGrid) els.stageGrid.classList.toggle('video-fit-cover', media.videoCover);
   if (media.bgMode === 'custom' && !media.customBgDataUrl) {
     media.bgMode = 'none';
   }
@@ -1261,6 +1268,7 @@ async function applyVirtualBgSelection(nextMode) {
     if (els.customBgInput) els.customBgInput.click();
     return;
   }
+  const reqSeq = ++media.bgSelectionSeq;
   media.bgMode = nextMode || 'none';
   saveMediaPrefs();
   syncBgPickerUI();
@@ -1280,6 +1288,7 @@ async function applyVirtualBgSelection(nextMode) {
           imageUrl,
           onStatus: setBgStatusText,
         });
+        if (reqSeq !== media.bgSelectionSeq) return;
         setBgStatusText('');
         showToast('Фон камеры обновлён');
         return;
@@ -1289,12 +1298,13 @@ async function applyVirtualBgSelection(nextMode) {
     }
 
     const outTrack = await buildActiveVideoTrack(media.rawVideoTrack);
+    if (reqSeq !== media.bgSelectionSeq) return;
     if (media.videoTrack && media.videoTrack !== media.rawVideoTrack && media.videoTrack !== outTrack) {
       try { media.videoTrack.stop(); } catch {}
     }
     media.videoTrack = outTrack;
     media.localVideoStream = new MediaStream([outTrack]);
-    await applyTrackToAllPeers('video', outTrack);
+    await applyTrackToAllPeers('video', getOutgoingVideoTrack() || outTrack);
     await applyAllVideoSenderParams();
     updateDockControls();
     syncRelaySenders();
@@ -1315,12 +1325,14 @@ async function applyVirtualBgSelection(nextMode) {
           imageUrl,
           onStatus: setBgStatusText,
         });
+        if (reqSeq !== media.bgSelectionSeq) return;
         setBgStatusText('');
         return;
       } catch {}
     }
 
     const outTrack = await buildActiveVideoTrack(media.previewRawTrack);
+    if (reqSeq !== media.bgSelectionSeq) return;
     if (media.previewTrack && media.previewTrack !== media.previewRawTrack && media.previewTrack !== outTrack) {
       try { media.previewTrack.stop(); } catch {}
     }
@@ -5160,6 +5172,14 @@ els.mirrorSelfToggle.addEventListener('change', () => {
   updateDockControls();
 });
 
+if (els.videoCoverToggle) {
+  els.videoCoverToggle.addEventListener('change', () => {
+    media.videoCover = els.videoCoverToggle.checked;
+    saveMediaPrefs();
+    if (els.stageGrid) els.stageGrid.classList.toggle('video-fit-cover', media.videoCover);
+  });
+}
+
 els.previewCamBtn.addEventListener('click', () => {
   if (media.previewStream) {
     stopCameraPreview();
@@ -5303,23 +5323,12 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
   navigator.mediaDevices.addEventListener('devicechange', refreshDeviceLists);
 }
 
-// Boot: apply saved prefs, check ?room=CODE (or server auto-invite) and saved session
+// Boot: apply saved prefs, check explicit ?room=CODE invite and saved session
 (async function init() {
   applyPrefsToSettingsUI();
 
   const params = new URLSearchParams(window.location.search);
-  let queryRoom = (params.get('room') || window.__AUTO_INVITE_ROOM__ || '').trim().toUpperCase();
-
-  if (!queryRoom && !params.has('host')) {
-    try {
-      const res = await api('/api/active-invite');
-      if (res.roomCode) {
-        queryRoom = String(res.roomCode).trim().toUpperCase();
-      }
-    } catch {
-      // ignore
-    }
-  }
+  const queryRoom = (params.get('room') || window.__AUTO_INVITE_ROOM__ || '').trim().toUpperCase();
 
   if (queryRoom) {
     setInviteLandingMode(queryRoom);

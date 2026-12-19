@@ -240,7 +240,7 @@
             const extracted = extractPersonMaskData(result);
             if (extracted) {
               const { width: mw, height: mh, floatData, invert } = extracted;
-              if (maskCanvas.width !== mw || maskCanvas.height !== mh) {
+              if (!maskImageData || !prevAlpha || maskCanvas.width !== mw || maskCanvas.height !== mh) {
                 maskCanvas.width = mw;
                 maskCanvas.height = mh;
                 maskImageData = maskCtx.createImageData(mw, mh);
