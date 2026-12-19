@@ -210,8 +210,8 @@
     const vw = rawVideoEl.videoWidth;
     const vh = rawVideoEl.videoHeight;
     if (rawVideoEl.readyState >= 2 && vw > 0 && vh > 0) {
-      // Ограничиваем размер обработки до 640px по ширине (или 720p), чтобы сохранять плавный FPS
-      const maxW = vw > 960 ? 854 : vw;
+      // Сохраняем чёткое HD-качество (до 1280px) без падения FPS при сегментации
+      const maxW = vw > 1280 ? 1280 : vw;
       const scale = Math.min(1, maxW / vw);
       const cw = Math.max(160, Math.round((vw * scale) / 2) * 2);
       const ch = Math.max(120, Math.round((vh * scale) / 2) * 2);
@@ -388,7 +388,7 @@
       await new Promise((r) => setTimeout(r, 35));
     }
 
-    const w = Math.max(320, Math.min(854, rawVideoEl.videoWidth || 640));
+    const w = Math.max(320, Math.min(1280, rawVideoEl.videoWidth || 640));
     const h = Math.max(180, Math.round((w * (rawVideoEl.videoHeight || 360)) / (rawVideoEl.videoWidth || 640)));
 
     if (!outCanvas) {

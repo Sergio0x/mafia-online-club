@@ -250,8 +250,9 @@
                   <label for="videoQualitySelect">Разрешение</label>
                   <select id="videoQualitySelect">
                     <option value="360">360p (быстро)</option>
-                    <option value="480" selected>480p (стандарт)</option>
-                    <option value="720">720p HD</option>
+                    <option value="480">480p (стандарт)</option>
+                    <option value="720" selected>720p HD</option>
+                    <option value="1080">1080p Full HD</option>
                   </select>
                 </div>
                 <div class="form-group compact">
@@ -260,6 +261,25 @@
                     <option value="15">15 FPS</option>
                     <option value="24" selected>24 FPS</option>
                     <option value="30">30 FPS</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="settings-two-col">
+                <div class="form-group compact">
+                  <label for="screenQualitySelect">Качество экрана</label>
+                  <select id="screenQualitySelect">
+                    <option value="1080">1080p Full HD</option>
+                    <option value="1440" selected>2K QHD (1440p)</option>
+                    <option value="2160">4K UHD (2160p)</option>
+                  </select>
+                </div>
+                <div class="form-group compact">
+                  <label for="screenFpsSelect">FPS экрана</label>
+                  <select id="screenFpsSelect">
+                    <option value="15">15 FPS (чётко)</option>
+                    <option value="30" selected>30 FPS (стандарт)</option>
+                    <option value="60">60 FPS (плавно)</option>
                   </select>
                 </div>
               </div>
@@ -348,6 +368,14 @@
                 <span class="dock-label">Камера</span>
               </button>
               <button id="camMenuBtn" class="dock-caret-btn" title="Настройки камеры и фона">▾</button>
+            </div>
+
+            <div id="screenSplitBtn" class="dock-split-btn">
+              <button id="screenToggleBtn" class="dock-btn" title="Включить демонстрацию экрана (до 2K / 4K)">
+                <span class="dock-icon">🖥️</span>
+                <span class="dock-label">Экран</span>
+              </button>
+              <button id="screenMenuBtn" class="dock-caret-btn" title="Настройки качества демонстрации экрана">▾</button>
             </div>
 
             <div class="dock-split-btn">

@@ -19,6 +19,13 @@ const QUALITY_MAP = {
   360: { width: 640, height: 360 },
   480: { width: 854, height: 480 },
   720: { width: 1280, height: 720 },
+  1080: { width: 1920, height: 1080 },
+};
+
+const SCREEN_QUALITY_MAP = {
+  1080: { width: 1920, height: 1080, label: '1080p Full HD' },
+  1440: { width: 2560, height: 1440, label: '2K QHD' },
+  2160: { width: 3840, height: 2160, label: '4K UHD' },
 };
 
 const PHASE_LABELS = {
@@ -67,8 +74,10 @@ function loadMediaPrefs() {
     noiseSuppression: true,
     autoGainControl: true,
     masterVolume: 100,
-    videoQuality: '480',
+    videoQuality: '720',
     videoFps: '24',
+    screenQuality: '1440',
+    screenFps: '30',
     mirrorSelf: true,
     botVoiceEnabled: true,
     bgMode: 'none',
@@ -135,6 +144,7 @@ const state = {
 const media = {
   micOn: false,
   camOn: false,
+  screenOn: false,
   deafened: false,
   userWantedCam: false,
   eliminatedCamShutdownDone: false,
@@ -149,8 +159,10 @@ const media = {
   noiseSuppression: initialPrefs.noiseSuppression,
   autoGainControl: initialPrefs.autoGainControl,
   masterVolume: Number(initialPrefs.masterVolume) || 100,
-  videoQuality: String(initialPrefs.videoQuality || '480'),
+  videoQuality: String(initialPrefs.videoQuality || '720'),
   videoFps: String(initialPrefs.videoFps || '24'),
+  screenQuality: String(initialPrefs.screenQuality || '1440'),
+  screenFps: String(initialPrefs.screenFps || '30'),
   mirrorSelf: initialPrefs.mirrorSelf !== false,
   bgMode: String(initialPrefs.bgMode || 'none'),
   customBgDataUrl: loadCustomBgDataUrl(),
@@ -158,6 +170,8 @@ const media = {
   rawVideoTrack: null,
   videoTrack: null,
   localVideoStream: null,
+  screenTrack: null,
+  localScreenStream: null,
   previewRawTrack: null,
   previewTrack: null,
   previewStream: null,
@@ -241,6 +255,9 @@ const els = {
   micMenuBtn: document.getElementById('micMenuBtn'),
   camToggleBtn: document.getElementById('camToggleBtn'),
   camMenuBtn: document.getElementById('camMenuBtn'),
+  screenSplitBtn: document.getElementById('screenSplitBtn'),
+  screenToggleBtn: document.getElementById('screenToggleBtn'),
+  screenMenuBtn: document.getElementById('screenMenuBtn'),
   deafenToggleBtn: document.getElementById('deafenToggleBtn'),
   speakerMenuBtn: document.getElementById('speakerMenuBtn'),
   readyToggleBtn: document.getElementById('readyToggleBtn'),
@@ -271,6 +288,8 @@ const els = {
   refreshCamsBtn: document.getElementById('refreshCamsBtn'),
   videoQualitySelect: document.getElementById('videoQualitySelect'),
   videoFpsSelect: document.getElementById('videoFpsSelect'),
+  screenQualitySelect: document.getElementById('screenQualitySelect'),
+  screenFpsSelect: document.getElementById('screenFpsSelect'),
   mirrorSelfToggle: document.getElementById('mirrorSelfToggle'),
   bgPickerGrid: document.getElementById('bgPickerGrid'),
   bgStatusText: document.getElementById('bgStatusText'),
@@ -330,6 +349,8 @@ function saveMediaPrefs() {
         masterVolume: media.masterVolume,
         videoQuality: media.videoQuality,
         videoFps: media.videoFps,
+        screenQuality: media.screenQuality,
+        screenFps: media.screenFps,
         mirrorSelf: media.mirrorSelf,
         botVoiceEnabled: state.botVoiceEnabled,
         bgMode: media.bgMode,
@@ -392,6 +413,12 @@ function applyPrefsToSettingsUI() {
   els.masterVolumeValue.textContent = `${media.masterVolume}%`;
   els.videoQualitySelect.value = media.videoQuality;
   els.videoFpsSelect.value = media.videoFps;
+  if (els.screenQualitySelect) els.screenQualitySelect.value = media.screenQuality;
+  if (els.screenFpsSelect) els.screenFpsSelect.value = media.screenFps;
+  if (els.screenSplitBtn) {
+    const canShare = Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
+    els.screenSplitBtn.classList.toggle('hidden', !canShare);
+  }
   els.mirrorSelfToggle.checked = media.mirrorSelf;
   if (media.bgMode === 'custom' && !media.customBgDataUrl) {
     media.bgMode = 'none';
@@ -720,6 +747,26 @@ async function refreshDeviceLists() {
   }
 }
 
+function getOutgoingVideoTrack() {
+  if (media.screenOn && media.screenTrack && media.screenTrack.readyState === 'live') {
+    return media.screenTrack;
+  }
+  if (media.camOn && media.videoTrack && media.videoTrack.readyState === 'live') {
+    return media.videoTrack;
+  }
+  return null;
+}
+
+function getOutgoingVideoStream() {
+  if (media.screenOn && media.localScreenStream) {
+    return media.localScreenStream;
+  }
+  if (media.camOn && media.localVideoStream) {
+    return media.localVideoStream;
+  }
+  return null;
+}
+
 async function syncMediaStateToServer() {
   if (!state.code || !state.playerId || !state.token) return;
   try {
@@ -729,7 +776,8 @@ async function syncMediaStateToServer() {
         playerId: state.playerId,
         token: state.token,
         micOn: media.micOn,
-        camOn: media.camOn,
+        camOn: Boolean(media.camOn || media.screenOn),
+        screenOn: Boolean(media.screenOn),
       }),
     });
   } catch {
@@ -740,6 +788,8 @@ async function syncMediaStateToServer() {
 function updateDockControls() {
   const effectiveMicOn = media.micOn && !media.forcedMuted;
   const effectiveCamOn = media.camOn && !media.forcedCamHidden;
+  const effectiveScreenOn = media.screenOn && !media.forcedCamHidden;
+  const effectiveVideoStream = !media.forcedCamHidden ? getOutgoingVideoStream() : null;
 
   els.micToggleBtn.disabled = media.forcedMuted;
   els.micToggleBtn.classList.toggle('is-active', effectiveMicOn);
@@ -752,7 +802,7 @@ function updateDockControls() {
       : 'Выкл. мик';
 
   els.camToggleBtn.disabled = media.forcedCamHidden;
-  els.camToggleBtn.classList.toggle('is-active', effectiveCamOn);
+  els.camToggleBtn.classList.toggle('is-active', effectiveCamOn && !effectiveScreenOn);
   els.camToggleBtn.classList.toggle('is-off', !effectiveCamOn);
   els.camToggleBtn.querySelector('.dock-icon').textContent = effectiveCamOn ? '📹' : '📷';
   els.camToggleBtn.querySelector('.dock-label').textContent = media.forcedCamHidden
@@ -760,6 +810,13 @@ function updateDockControls() {
     : effectiveCamOn
       ? 'Камера вкл'
       : 'Камера';
+
+  if (els.screenToggleBtn) {
+    els.screenToggleBtn.disabled = media.forcedCamHidden;
+    els.screenToggleBtn.classList.toggle('is-screen-active', effectiveScreenOn);
+    els.screenToggleBtn.querySelector('.dock-icon').textContent = effectiveScreenOn ? '🖥️' : '🖥️';
+    els.screenToggleBtn.querySelector('.dock-label').textContent = effectiveScreenOn ? 'Стоп экран' : 'Экран';
+  }
 
   els.deafenToggleBtn.classList.toggle('is-off', media.deafened);
   els.deafenToggleBtn.querySelector('.dock-icon').textContent = media.deafened ? '🔕' : '🎧';
@@ -781,12 +838,14 @@ function updateDockControls() {
 
   const myCard = cardsById.get(state.playerId);
   if (myCard) {
-    if (effectiveCamOn && media.localVideoStream) {
-      if (myCard.videoEl.srcObject !== media.localVideoStream) {
-        myCard.videoEl.srcObject = media.localVideoStream;
+    myCard.root.classList.toggle('is-screen-sharing', effectiveScreenOn);
+    if (myCard.screenPill) myCard.screenPill.classList.toggle('hidden', !effectiveScreenOn);
+    if (effectiveVideoStream) {
+      if (myCard.videoEl.srcObject !== effectiveVideoStream) {
+        myCard.videoEl.srcObject = effectiveVideoStream;
       }
       myCard.videoEl.play().catch(() => {});
-      myCard.videoEl.classList.toggle('is-mirrored', media.mirrorSelf);
+      myCard.videoEl.classList.toggle('is-mirrored', !effectiveScreenOn && media.mirrorSelf);
       myCard.root.classList.add('has-video');
     } else {
       myCard.videoEl.srcObject = null;
@@ -794,8 +853,8 @@ function updateDockControls() {
     }
     myCard.micBadge.textContent = effectiveMicOn ? '🎙️' : '🔇';
     myCard.micBadge.classList.toggle('is-muted', !effectiveMicOn);
-    myCard.camBadge.textContent = effectiveCamOn ? '📹' : '📷✕';
-    myCard.camBadge.classList.toggle('is-muted', !effectiveCamOn);
+    myCard.camBadge.textContent = effectiveScreenOn ? '🖥️' : effectiveCamOn ? '📹' : '📷✕';
+    myCard.camBadge.classList.toggle('is-muted', !effectiveCamOn && !effectiveScreenOn);
   }
 
   syncCameraPreviewUI();
@@ -831,22 +890,83 @@ function isMobileDevice() {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
 }
 
+function getActiveVideoPeersCount() {
+  if (!state.room) return Math.max(1, peers.size);
+  let activeRemoteVideo = 0;
+  for (const p of state.room.players) {
+    if (p.id === state.playerId || p.isBot || !p.connected) continue;
+    if (p.camOn || p.screenOn) activeRemoteVideo += 1;
+  }
+  // Учитываем и общее число живых пиров (чтобы не перегружать исходящий канал),
+  // но если камеры включены не у всех — сохраняем максимальное качество!
+  const effectivePeers = Math.max(1, activeRemoteVideo, Math.ceil(peers.size * 0.75));
+  return effectivePeers;
+}
+
 function getDynamicVideoProfile() {
-  const peerCount = Math.max(1, peers.size);
+  const peerCount = getActiveVideoPeersCount();
   const mobile = isMobileDevice();
+
+  // Демонстрация экрана (1080p / 2K 1440p / 4K 2160p): приоритет чёткости + защита телефонов при толпе
+  if (media.screenOn) {
+    const sq = String(media.screenQuality || '1440');
+    const sfps = Number(media.screenFps) || 30;
+    if (peerCount >= 8) {
+      return { maxBitrate: 1_100_000, maxFramerate: Math.min(sfps, 20), scaleResolutionDownBy: 1.5, isScreen: true };
+    }
+    if (peerCount >= 5) {
+      return { maxBitrate: 1_800_000, maxFramerate: Math.min(sfps, 24), scaleResolutionDownBy: 1.25, isScreen: true };
+    }
+    if (peerCount >= 3) {
+      return {
+        maxBitrate: sq === '2160' ? 3_400_000 : sq === '1440' ? 2_800_000 : 2_000_000,
+        maxFramerate: Math.min(sfps, 30),
+        scaleResolutionDownBy: 1.0,
+        isScreen: true,
+      };
+    }
+    return {
+      maxBitrate: sq === '2160' ? 6_000_000 : sq === '1440' ? 4_200_000 : 2_800_000,
+      maxFramerate: sfps,
+      scaleResolutionDownBy: 1.0,
+      isScreen: true,
+    };
+  }
+
+  // Веб-камера (адаптивно: кристальное Full HD при малом числе камер, плавно без лагов на телефонах при 6–12 игроках)
+  const isFhd = String(media.videoQuality) === '1080';
+  const isHd = isFhd || String(media.videoQuality) === '720';
+  const reqFps = Number(media.videoFps) || 24;
+
   if (peerCount >= 8) {
-    return { maxBitrate: mobile ? 200_000 : 260_000, maxFramerate: 15, scaleResolutionDownBy: 2.0 };
+    return { maxBitrate: mobile ? 220_000 : 380_000, maxFramerate: 15, scaleResolutionDownBy: 2.0, isScreen: false };
   }
   if (peerCount >= 5) {
-    return { maxBitrate: mobile ? 340_000 : 420_000, maxFramerate: 20, scaleResolutionDownBy: 1.5 };
+    return { maxBitrate: mobile ? 420_000 : 720_000, maxFramerate: 20, scaleResolutionDownBy: 1.5, isScreen: false };
   }
   if (peerCount >= 3) {
-    return { maxBitrate: mobile ? 560_000 : 750_000, maxFramerate: 24, scaleResolutionDownBy: 1.2 };
+    return {
+      maxBitrate: isFhd ? (mobile ? 850_000 : 1_500_000) : mobile ? 620_000 : 950_000,
+      maxFramerate: Math.min(reqFps, 24),
+      scaleResolutionDownBy: mobile ? 1.25 : 1.0,
+      isScreen: false,
+    };
   }
   return {
-    maxBitrate: mobile ? 900_000 : 1_250_000,
-    maxFramerate: Number(media.videoFps) || 24,
+    maxBitrate: isFhd
+      ? mobile
+        ? 1_600_000
+        : 2_800_000
+      : isHd
+        ? mobile
+          ? 1_150_000
+          : 1_800_000
+        : mobile
+          ? 850_000
+          : 1_250_000,
+    maxFramerate: reqFps,
     scaleResolutionDownBy: 1.0,
+    isScreen: false,
   };
 }
 
@@ -886,7 +1006,11 @@ async function applyVideoSenderParams(peer) {
       params.encodings = [{}];
     }
     const profile = getDynamicVideoProfile();
-    params.degradationPreference = 'maintain-framerate';
+    params.degradationPreference = profile.isScreen
+      ? 'maintain-resolution'
+      : String(media.videoQuality) === '1080'
+        ? 'balanced'
+        : 'maintain-framerate';
     params.encodings[0].maxBitrate = profile.maxBitrate;
     params.encodings[0].maxFramerate = profile.maxFramerate;
     params.encodings[0].scaleResolutionDownBy = profile.scaleResolutionDownBy;
@@ -938,8 +1062,9 @@ async function syncLocalTracksToPeer(peer) {
   if (media.audioTrack) {
     await applyTrackToPeer(peer, 'audio', media.audioTrack);
   }
-  if (media.videoTrack) {
-    await applyTrackToPeer(peer, 'video', media.videoTrack);
+  const outVideo = getOutgoingVideoTrack();
+  if (outVideo) {
+    await applyTrackToPeer(peer, 'video', outVideo);
   }
 }
 
@@ -957,12 +1082,12 @@ function buildAudioConstraints(deviceId = '') {
 }
 
 function buildVideoConstraints(deviceId = '') {
-  const q = QUALITY_MAP[media.videoQuality] || QUALITY_MAP['480'];
+  const q = QUALITY_MAP[media.videoQuality] || QUALITY_MAP['720'];
   const fps = Number(media.videoFps) || 24;
   const portraitMobile = isMobileDevice() && window.innerHeight > window.innerWidth;
   const videoConstraints = {
-    width: { ideal: portraitMobile ? q.height : q.width, max: 1280 },
-    height: { ideal: portraitMobile ? q.width : q.height, max: 1280 },
+    width: { ideal: portraitMobile ? q.height : q.width, max: 1920 },
+    height: { ideal: portraitMobile ? q.width : q.height, max: 1920 },
     frameRate: { ideal: fps, max: 30 },
   };
   if (deviceId) {
@@ -1322,7 +1447,12 @@ async function enableCamera({ forceNewTrack = false } = {}) {
       }
     };
 
-    await applyTrackToAllPeers('video', outTrack);
+    try {
+      if ('contentHint' in outTrack) outTrack.contentHint = 'motion';
+    } catch {}
+
+    const activeOutTrack = getOutgoingVideoTrack() || outTrack;
+    await applyTrackToAllPeers('video', activeOutTrack);
     await applyAllVideoSenderParams();
     for (const peer of peers.values()) {
       if (!peer.sentVideoOnce && peer.pc.signalingState === 'stable') {
@@ -1363,16 +1493,126 @@ async function disableCamera({ preserveWanted = false } = {}) {
   media.localVideoStream = null;
   media.camOn = false;
   setBgStatusText('');
-  await applyTrackToAllPeers('video', null);
+  await applyTrackToAllPeers('video', getOutgoingVideoTrack());
   updateDockControls();
   await syncMediaStateToServer();
   syncRelaySenders();
+}
+
+async function startScreenShare() {
+  if (!isSecureForMedia()) {
+    els.httpsWarningBanner.classList.remove('hidden');
+    showToast('Для демонстрации экрана нужен HTTPS или localhost.');
+    return false;
+  }
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+    showToast('Этот браузер не поддерживает демонстрацию экрана.');
+    return false;
+  }
+  if (media.forcedCamHidden) {
+    showToast('Ведущий скрыл видео (ночная фаза или выбывание).');
+    return false;
+  }
+
+  const sq = SCREEN_QUALITY_MAP[media.screenQuality] || SCREEN_QUALITY_MAP['1440'];
+  const sfps = Number(media.screenFps) || 30;
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { ideal: sq.width, max: sq.width },
+        height: { ideal: sq.height, max: sq.height },
+        frameRate: { ideal: sfps, max: sfps },
+      },
+      audio: false,
+    });
+    const track = stream.getVideoTracks()[0];
+    if (!track) return false;
+
+    if (media.screenTrack) {
+      media.screenTrack.onended = null;
+      try { media.screenTrack.stop(); } catch {}
+    }
+
+    try {
+      if ('contentHint' in track) track.contentHint = sfps >= 45 ? 'motion' : 'detail';
+    } catch {}
+
+    media.screenTrack = track;
+    media.localScreenStream = new MediaStream([track]);
+    media.screenOn = true;
+
+    track.onended = () => {
+      if (media.screenTrack === track) {
+        stopScreenShare();
+      }
+    };
+
+    await applyTrackToAllPeers('video', track);
+    await applyAllVideoSenderParams();
+    for (const peer of peers.values()) {
+      if (!peer.sentVideoOnce && peer.pc.signalingState === 'stable') {
+        peer.sentVideoOnce = true;
+        negotiatePeer(peer.id);
+      }
+    }
+    updateDockControls();
+    await syncMediaStateToServer();
+    syncRelaySenders();
+    showToast(`🖥️ Демонстрация экрана запущена (${sq.label}, ${sfps} FPS)`);
+    return true;
+  } catch (err) {
+    if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+      return false;
+    }
+    showToast(`Не удалось запустить экран: ${err?.message || 'отменено'}`);
+    return false;
+  }
+}
+
+async function stopScreenShare({ silent = false } = {}) {
+  if (!media.screenOn && !media.screenTrack) return;
+  if (media.screenTrack) {
+    media.screenTrack.onended = null;
+    try { media.screenTrack.stop(); } catch {}
+    media.screenTrack = null;
+  }
+  media.localScreenStream = null;
+  media.screenOn = false;
+
+  const fallbackTrack = getOutgoingVideoTrack();
+  await applyTrackToAllPeers('video', fallbackTrack);
+  await applyAllVideoSenderParams();
+  updateDockControls();
+  await syncMediaStateToServer();
+  syncRelaySenders();
+  if (!silent) {
+    showToast('Демонстрация экрана остановлена');
+  }
+}
+
+async function toggleScreenShare() {
+  if (media.forcedCamHidden) {
+    showToast('Ведущий скрыл видео (ночная фаза или выбывание).');
+    return;
+  }
+  if (media.screenOn) {
+    await stopScreenShare();
+  } else {
+    await startScreenShare();
+  }
 }
 
 async function toggleCamera() {
   if (media.forcedCamHidden) {
     showToast('Ведущий скрыл камеры (ночная фаза или выбывание).');
     return;
+  }
+  if (media.screenOn) {
+    await stopScreenShare({ silent: true });
+    if (media.camOn) {
+      showToast('Переключено с экрана на камеру');
+      return;
+    }
   }
   if (media.camOn) {
     media.userWantedCam = false;
@@ -1507,14 +1747,21 @@ function stopLocalMedia() {
     try { media.rawVideoTrack.stop(); } catch {}
     media.rawVideoTrack = null;
   }
+  if (media.screenTrack) {
+    media.screenTrack.onended = null;
+    try { media.screenTrack.stop(); } catch {}
+    media.screenTrack = null;
+  }
   media.videoTrack = null;
   if (media.localAnalyser?.source) {
     try { media.localAnalyser.source.disconnect(); } catch {}
   }
   media.localAnalyser = null;
   media.localVideoStream = null;
+  media.localScreenStream = null;
   media.micOn = false;
   media.camOn = false;
+  media.screenOn = false;
   media.deafened = false;
   media.userWantedCam = false;
   media.eliminatedCamShutdownDone = false;
@@ -1690,7 +1937,8 @@ function stopRelayVideoSender() {
 }
 
 function startRelayVideoSender() {
-  if (!media.camOn || !media.localVideoStream) {
+  const outStream = getOutgoingVideoStream();
+  if (!outStream) {
     stopRelayVideoSender();
     return;
   }
@@ -1700,8 +1948,8 @@ function startRelayVideoSender() {
     relay.videoEl.playsInline = true;
     relay.videoEl.autoplay = true;
   }
-  if (relay.videoEl.srcObject !== media.localVideoStream) {
-    relay.videoEl.srcObject = media.localVideoStream;
+  if (relay.videoEl.srcObject !== outStream) {
+    relay.videoEl.srcObject = outStream;
     relay.videoEl.play().catch(() => {});
   }
   if (!relay.canvas) {
@@ -1712,9 +1960,10 @@ function startRelayVideoSender() {
 
   const intervalMs = peers.size >= 5 ? 165 : 115;
   relay.videoTimer = setInterval(() => {
+    const curStream = getOutgoingVideoStream();
     if (
       state.relayDemandCount <= 0 ||
-      !media.camOn ||
+      !curStream ||
       !state.ws ||
       state.ws.readyState !== WebSocket.OPEN ||
       state.ws.bufferedAmount > 96 * 1024 ||
@@ -1728,7 +1977,7 @@ function startRelayVideoSender() {
 
     const vw = relay.videoEl.videoWidth;
     const vh = relay.videoEl.videoHeight;
-    const maxDim = peers.size >= 5 ? 260 : 360;
+    const maxDim = media.screenOn ? (peers.size >= 5 ? 540 : 760) : peers.size >= 5 ? 260 : 360;
     const scale = Math.min(1, maxDim / Math.max(vw, vh));
     const tw = Math.max(80, Math.round(vw * scale));
     const th = Math.max(60, Math.round(vh * scale));
@@ -1755,7 +2004,7 @@ function startRelayVideoSender() {
         }
       },
       'image/jpeg',
-      peers.size >= 5 ? 0.58 : 0.72
+      media.screenOn ? 0.78 : peers.size >= 5 ? 0.58 : 0.72
     );
   }, intervalMs);
 }
@@ -1772,7 +2021,7 @@ function syncRelaySenders() {
   } else {
     stopRelayAudioSender();
   }
-  if (active && media.camOn && !media.forcedCamHidden && media.localVideoStream) {
+  if (active && !media.forcedCamHidden && getOutgoingVideoStream()) {
     startRelayVideoSender();
   } else {
     stopRelayVideoSender();
@@ -1973,7 +2222,7 @@ function createPeerConnection(remoteId) {
     relaySpeakingUntil: 0,
     createdAt: Date.now(),
     sentAudioOnce: Boolean(media.audioTrack),
-    sentVideoOnce: Boolean(media.videoTrack),
+    sentVideoOnce: Boolean(getOutgoingVideoTrack()),
     iceRestartCount: 0,
     lastFramesDecoded: 0,
     staleVideoTicks: 0,
@@ -2059,14 +2308,14 @@ function createPeerConnection(remoteId) {
 
   if (!peer.polite) {
     pc.addTransceiver(media.audioTrack || 'audio', { direction: 'sendrecv' });
-    const videoTx = pc.addTransceiver(media.videoTrack || 'video', { direction: 'sendrecv' });
+    const videoTx = pc.addTransceiver(getOutgoingVideoTrack() || 'video', { direction: 'sendrecv' });
     preferHardwareVideoCodecs(videoTx);
   } else {
     peer.politeFallbackTimer = setTimeout(() => {
       peer.politeFallbackTimer = null;
       if (peers.get(remoteId) === peer && pc.getTransceivers().length === 0 && pc.signalingState === 'stable') {
         pc.addTransceiver(media.audioTrack || 'audio', { direction: 'sendrecv' });
-        const videoTx = pc.addTransceiver(media.videoTrack || 'video', { direction: 'sendrecv' });
+        const videoTx = pc.addTransceiver(getOutgoingVideoTrack() || 'video', { direction: 'sendrecv' });
         preferHardwareVideoCodecs(videoTx);
       }
     }, 2200);
@@ -2608,20 +2857,29 @@ function enforceGameMediaPolicy(game) {
     enableMic({ silentIfDenied: true });
   }
 
-  // 2. Локальная камера (приватность выбывших — при выбывании камера выключается
-  // полностью и после окончания партии НЕ включается сама внезапно!)
+  // 2. Локальная камера и демонстрация экрана (приватность выбывших — при выбывании видео выключается
+  // полностью и после окончания партии НЕ включается само внезапно!)
   if (isElimEver && !media.eliminatedCamShutdownDone) {
     media.eliminatedCamShutdownDone = true;
     media.userWantedCam = false;
+    if (media.screenOn || media.screenTrack) {
+      stopScreenShare({ silent: true });
+    }
     if (media.camOn || media.videoTrack) {
       disableCamera();
     }
   } else if (isElimLocked) {
     media.userWantedCam = false;
+    if (media.screenOn || media.screenTrack) {
+      stopScreenShare({ silent: true });
+    }
     if (media.camOn || media.videoTrack) {
       disableCamera();
     }
   } else if (isForcedCamHidden) {
+    if (media.screenOn || media.screenTrack) {
+      stopScreenShare({ silent: true });
+    }
     if (media.camOn) {
       media.userWantedCam = true;
       disableCamera({ preserveWanted: true });
@@ -3781,6 +4039,10 @@ function createCardElements(player) {
   const rolePill = document.createElement('span');
   rolePill.className = 'card-pill card-pill-role hidden';
 
+  const screenPill = document.createElement('span');
+  screenPill.className = 'card-pill card-pill-screen hidden';
+  screenPill.textContent = '🖥️ Экран';
+
   const readyPill = document.createElement('span');
   readyPill.className = 'card-pill card-pill-ready hidden';
   readyPill.textContent = '✓';
@@ -3793,7 +4055,7 @@ function createCardElements(player) {
     rtcPill.textContent = 'Связь…';
   }
 
-  topBadges.append(seatPill, hostPill, botPill, speakerPill, nominatedPill, rolePill, readyPill);
+  topBadges.append(seatPill, hostPill, botPill, speakerPill, nominatedPill, rolePill, screenPill, readyPill);
   if (rtcPill) topBadges.appendChild(rtcPill);
 
   const topActions = document.createElement('div');
@@ -3991,6 +4253,7 @@ function createCardElements(player) {
     speakerPill,
     nominatedPill,
     rolePill,
+    screenPill,
     readyPill,
     rtcPill,
     swapBtn,
@@ -4146,12 +4409,15 @@ function renderRoom() {
 
       if (!isBot) {
         const peer = peers.get(player.id);
+        const effScreen = Boolean(player.screenOn && !isForcedCamHidden);
+        card.root.classList.toggle('is-screen-sharing', effScreen);
+        if (card.screenPill) card.screenPill.classList.toggle('hidden', !effScreen);
         syncRemoteCardVideo(player.id);
         const effMic = Boolean(player.micOn && !isForcedMuted);
-        const effCam = Boolean(player.camOn && !isForcedCamHidden);
+        const effCam = Boolean((player.camOn || player.screenOn) && !isForcedCamHidden);
         card.micBadge.textContent = effMic ? '🎙️' : '🔇';
         card.micBadge.classList.toggle('is-muted', !effMic);
-        card.camBadge.textContent = effCam ? '📹' : '📷✕';
+        card.camBadge.textContent = effScreen ? '🖥️' : effCam ? '📹' : '📷✕';
         card.camBadge.classList.toggle('is-muted', !effCam);
         if (peer) updatePeerCardRtcBadge(player.id, peer.rtcState, peer.iceRestartCount, peer.relayActive);
       }
@@ -4752,6 +5018,7 @@ els.leaveRoomBtn.addEventListener('click', async () => {
 
 els.micToggleBtn.addEventListener('click', toggleMic);
 els.camToggleBtn.addEventListener('click', toggleCamera);
+if (els.screenToggleBtn) els.screenToggleBtn.addEventListener('click', toggleScreenShare);
 els.deafenToggleBtn.addEventListener('click', toggleDeafen);
 
 els.readyToggleBtn.addEventListener('click', async () => {
@@ -4771,6 +5038,7 @@ els.mobileTabChatBtn.addEventListener('click', () => setMobileTab('chat'));
 els.micMenuBtn.addEventListener('click', () => openSettingsPopover('mic'));
 els.speakerMenuBtn.addEventListener('click', () => openSettingsPopover('speaker'));
 els.camMenuBtn.addEventListener('click', () => openSettingsPopover('cam'));
+if (els.screenMenuBtn) els.screenMenuBtn.addEventListener('click', () => openSettingsPopover('cam'));
 els.closeDevicePopoverBtn.addEventListener('click', closeSettingsPopover);
 
 for (const tabBtn of els.settingsTabs) {
@@ -4860,6 +5128,31 @@ async function handleVideoQualityChange() {
 
 els.videoQualitySelect.addEventListener('change', handleVideoQualityChange);
 els.videoFpsSelect.addEventListener('change', handleVideoQualityChange);
+
+async function handleScreenQualityChange() {
+  media.screenQuality = els.screenQualitySelect ? els.screenQualitySelect.value : '1440';
+  media.screenFps = els.screenFpsSelect ? els.screenFpsSelect.value : '30';
+  saveMediaPrefs();
+  if (media.screenOn && media.screenTrack) {
+    const sq = SCREEN_QUALITY_MAP[media.screenQuality] || SCREEN_QUALITY_MAP['1440'];
+    const sfps = Number(media.screenFps) || 30;
+    try {
+      await media.screenTrack.applyConstraints({
+        width: { ideal: sq.width, max: sq.width },
+        height: { ideal: sq.height, max: sq.height },
+        frameRate: { ideal: sfps, max: sfps },
+      });
+      if ('contentHint' in media.screenTrack) {
+        media.screenTrack.contentHint = sfps >= 45 ? 'motion' : 'detail';
+      }
+    } catch {}
+    await applyAllVideoSenderParams();
+    showToast(`Качество экрана обновлено: ${sq.label}, ${sfps} FPS`);
+  }
+}
+
+if (els.screenQualitySelect) els.screenQualitySelect.addEventListener('change', handleScreenQualityChange);
+if (els.screenFpsSelect) els.screenFpsSelect.addEventListener('change', handleScreenQualityChange);
 
 els.mirrorSelfToggle.addEventListener('change', () => {
   media.mirrorSelf = els.mirrorSelfToggle.checked;

@@ -1594,6 +1594,22 @@ input:focus, select:focus {
   border-color: transparent;
 }
 
+.card-pill-screen {
+  background: rgba(14, 165, 233, 0.9);
+  color: #031522;
+  border-color: transparent;
+}
+
+.peer-card.is-screen-sharing {
+  background: #04060a;
+}
+
+.peer-card.is-screen-sharing .peer-video,
+.peer-card.is-screen-sharing .peer-relay-img {
+  object-fit: contain !important;
+  transform: none !important;
+}
+
 .card-action-btn {
   width: 24px;
   height: 24px;
@@ -1842,6 +1858,12 @@ input:focus, select:focus {
   background: rgba(35, 165, 90, 0.22);
   border-color: rgba(35, 165, 90, 0.55);
   color: #bbf7d0;
+}
+
+.dock-btn.is-screen-active {
+  background: rgba(14, 165, 233, 0.24);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #bae6fd;
 }
 
 .dock-btn.is-off {
