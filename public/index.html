@@ -136,6 +136,18 @@
         <div class="stage-viewport">
           <div id="stageGrid" class="stage-grid" data-count="1"></div>
 
+          <!-- Кинематографичная вспышка смены фазы (не блокирует клики) -->
+          <div id="phaseSplash" class="phase-splash hidden" aria-hidden="true"></div>
+
+          <!-- Наглядная таблица итогов голосования (кто за кого голосовал) -->
+          <div id="voteResultsPanel" class="vote-results-panel hidden">
+            <div class="vote-results-head">
+              <span id="voteResultsTitle">📊 Итоги голосования</span>
+              <button id="closeVoteResultsBtn" class="icon-close-btn" type="button" title="Скрыть">✕</button>
+            </div>
+            <div id="voteResultsBody" class="vote-results-body"></div>
+          </div>
+
           <!-- Постоянная анонимная карточка своей роли скраю экрана (видна только вам) -->
           <div id="cornerRoleWidget" class="corner-role-widget hidden">
             <span id="cornerRoleIcon" class="corner-role-icon">🎭</span>
@@ -459,6 +471,20 @@
         <div class="role-reveal-actions">
           <button id="acceptRoleBtn" class="btn btn-primary btn-lg btn-full" type="button">
             ✓ Принять роль
+          </button>
+        </div>
+      </div>
+    </div>
+    <!-- Анонимное окно результата проверки Шерифа по центру экрана (видит только Шериф) -->
+    <div id="sheriffResultModal" class="role-reveal-backdrop hidden">
+      <div id="sheriffResultCard" class="role-reveal-card sheriff-result-card">
+        <div class="role-reveal-badge">🕵️ ПРОВЕРКА ШЕРИФА · ВИДИТЕ ТОЛЬКО ВЫ</div>
+        <div id="sheriffResultEmblem" class="role-reveal-emblem">🕵️</div>
+        <div id="sheriffResultTarget" class="sheriff-result-target">Игрок №1</div>
+        <h2 id="sheriffResultVerdict" class="sheriff-result-verdict">МАФИЯ</h2>
+        <div class="role-reveal-actions">
+          <button id="closeSheriffResultBtn" class="btn btn-primary btn-lg btn-full" type="button">
+            ✓ Понятно
           </button>
         </div>
       </div>

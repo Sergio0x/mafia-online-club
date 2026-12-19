@@ -106,6 +106,14 @@ const state = {
   dragSourceId: null,
   lastActionBarSig: '',
   lastMafiaMsgCount: -1,
+  lastChatKey: '',
+  lastSplashKey: '',
+  dismissedVoteBreakdownId: null,
+  lastRenderedVoteBreakdownId: null,
+  lastSheriffCheckCount: 0,
+  sheriffModalTimer: null,
+  splashTimer: null,
+  knownPlayerIds: null,
 };
 
 const media = {
@@ -113,6 +121,7 @@ const media = {
   camOn: false,
   deafened: false,
   userWantedCam: false,
+  eliminatedCamShutdownDone: false,
   forcedMuted: false,
   forcedCamHidden: false,
   prevSpeakerId: null,
@@ -181,6 +190,17 @@ const els = {
   gameActionBar: document.getElementById('gameActionBar'),
 
   stageGrid: document.getElementById('stageGrid'),
+  phaseSplash: document.getElementById('phaseSplash'),
+  voteResultsPanel: document.getElementById('voteResultsPanel'),
+  voteResultsTitle: document.getElementById('voteResultsTitle'),
+  closeVoteResultsBtn: document.getElementById('closeVoteResultsBtn'),
+  voteResultsBody: document.getElementById('voteResultsBody'),
+  sheriffResultModal: document.getElementById('sheriffResultModal'),
+  sheriffResultCard: document.getElementById('sheriffResultCard'),
+  sheriffResultEmblem: document.getElementById('sheriffResultEmblem'),
+  sheriffResultTarget: document.getElementById('sheriffResultTarget'),
+  sheriffResultVerdict: document.getElementById('sheriffResultVerdict'),
+  closeSheriffResultBtn: document.getElementById('closeSheriffResultBtn'),
   cornerRoleWidget: document.getElementById('cornerRoleWidget'),
   cornerRoleIcon: document.getElementById('cornerRoleIcon'),
   cornerRoleName: document.getElementById('cornerRoleName'),
@@ -699,6 +719,7 @@ function updateDockControls() {
       if (myCard.videoEl.srcObject !== media.localVideoStream) {
         myCard.videoEl.srcObject = media.localVideoStream;
       }
+      myCard.videoEl.play().catch(() => {});
       myCard.videoEl.classList.toggle('is-mirrored', media.mirrorSelf);
       myCard.root.classList.add('has-video');
     } else {
@@ -746,16 +767,21 @@ function isMobileDevice() {
 
 function getDynamicVideoProfile() {
   const peerCount = Math.max(1, peers.size);
+  const mobile = isMobileDevice();
   if (peerCount >= 8) {
-    return { maxBitrate: 220_000, maxFramerate: 15, scaleResolutionDownBy: 2.0 };
+    return { maxBitrate: mobile ? 200_000 : 260_000, maxFramerate: 15, scaleResolutionDownBy: 2.0 };
   }
   if (peerCount >= 5) {
-    return { maxBitrate: 320_000, maxFramerate: 20, scaleResolutionDownBy: 1.5 };
+    return { maxBitrate: mobile ? 340_000 : 420_000, maxFramerate: 20, scaleResolutionDownBy: 1.5 };
   }
   if (peerCount >= 3) {
-    return { maxBitrate: 550_000, maxFramerate: 24, scaleResolutionDownBy: 1.25 };
+    return { maxBitrate: mobile ? 560_000 : 750_000, maxFramerate: 24, scaleResolutionDownBy: 1.2 };
   }
-  return { maxBitrate: 950_000, maxFramerate: Number(media.videoFps) || 24, scaleResolutionDownBy: 1.0 };
+  return {
+    maxBitrate: mobile ? 900_000 : 1_250_000,
+    maxFramerate: Number(media.videoFps) || 24,
+    scaleResolutionDownBy: 1.0,
+  };
 }
 
 function preferHardwareVideoCodecs(tx) {
@@ -1249,6 +1275,7 @@ function stopLocalMedia() {
   media.camOn = false;
   media.deafened = false;
   media.userWantedCam = false;
+  media.eliminatedCamShutdownDone = false;
   media.forcedMuted = false;
   media.forcedCamHidden = false;
   media.prevSpeakerId = null;
@@ -1459,7 +1486,7 @@ function startRelayVideoSender() {
 
     const vw = relay.videoEl.videoWidth;
     const vh = relay.videoEl.videoHeight;
-    const maxDim = peers.size >= 5 ? 240 : 300;
+    const maxDim = peers.size >= 5 ? 260 : 360;
     const scale = Math.min(1, maxDim / Math.max(vw, vh));
     const tw = Math.max(80, Math.round(vw * scale));
     const th = Math.max(60, Math.round(vh * scale));
@@ -1486,7 +1513,7 @@ function startRelayVideoSender() {
         }
       },
       'image/jpeg',
-      peers.size >= 5 ? 0.55 : 0.64
+      peers.size >= 5 ? 0.58 : 0.72
     );
   }, intervalMs);
 }
@@ -1518,9 +1545,17 @@ function updateRelaySubscriptions() {
     if (p.id === state.playerId || p.isBot || !p.connected) continue;
     const peer = peers.get(p.id);
     if (!peer) continue;
+    const card = cardsById.get(p.id);
+    const p2pVideoDecoded = Boolean(
+      card && card.videoEl && card.videoEl.readyState >= 2 && card.videoEl.videoWidth > 0
+    );
+    const needsVideoRescue = Boolean(
+      peer.rtcState === 'connected' && p.camOn && !p2pVideoDecoded && peer.staleVideoTicks >= 2
+    );
     const needsRelay =
-      peer.rtcState !== 'connected' &&
-      (now - peer.createdAt > 5500 || peer.rtcState === 'failed' || peer.iceRestartCount >= 1);
+      needsVideoRescue ||
+      (peer.rtcState !== 'connected' &&
+        (now - peer.createdAt > 5500 || peer.rtcState === 'failed' || peer.iceRestartCount >= 1));
     peer.relayActive = needsRelay;
     if (needsRelay) wanted.push(p.id);
     updatePeerCardRtcBadge(p.id, peer.rtcState, peer.iceRestartCount, peer.relayActive);
@@ -1544,9 +1579,10 @@ function handleRelayBinaryFrame(arrayBuffer) {
   const payload = view.subarray(2 + idLen);
 
   const peer = peers.get(fromId);
-  if (!peer || peer.rtcState === 'connected') return;
+  if (!peer) return;
 
   if (kind === 1) {
+    if (peer.rtcState === 'connected') return;
     if (!isRemoteAudioAllowed(fromId)) return;
     // Audio µ-law 16kHz
     const ctx = ensureAudioContext();
@@ -1589,9 +1625,13 @@ function handleRelayBinaryFrame(arrayBuffer) {
     peer.relayNextTime += buf.duration;
   } else if (kind === 2) {
     if (!isRemoteVideoAllowed(fromId)) return;
-    // Video JPEG frame
+    // Video JPEG frame (принимаем как резерв, если P2P-видео ещё не декодирует кадры)
     const card = cardsById.get(fromId);
     if (!card || !card.relayImgEl) return;
+    const p2pVideoReady = Boolean(
+      peer.rtcState === 'connected' && card.videoEl && card.videoEl.readyState >= 2 && card.videoEl.videoWidth > 0
+    );
+    if (p2pVideoReady) return;
     const blob = new Blob([payload], { type: 'image/jpeg' });
     const nextUrl = URL.createObjectURL(blob);
     const prevUrl = card.lastRelayUrl;
@@ -2012,14 +2052,23 @@ function syncRemoteCardVideo(playerId) {
     return;
   }
 
-  if (peer && peer.remoteVideoStream && card.videoEl.srcObject !== peer.remoteVideoStream) {
-    card.videoEl.srcObject = peer.remoteVideoStream;
-    card.videoEl.play().catch(() => {});
+  if (peer && peer.remoteVideoStream) {
+    if (card.videoEl.srcObject !== peer.remoteVideoStream) {
+      card.videoEl.srcObject = peer.remoteVideoStream;
+    }
+    if (player.camOn && card.videoEl.paused) {
+      card.videoEl.play().catch(() => {});
+    }
   }
-  const hasP2PVideo = Boolean(player.camOn && peer && peer.rtcState === 'connected' && peer.remoteVideoStream);
+  const videoHasFrames = Boolean(
+    card.videoEl &&
+      card.videoEl.readyState >= 2 &&
+      card.videoEl.videoWidth > 0 &&
+      card.videoEl.videoHeight > 0
+  );
+  const hasP2PVideo = Boolean(player.camOn && peer && peer.remoteVideoStream && videoHasFrames);
   const hasRelayVideo = Boolean(player.camOn && !hasP2PVideo && card.hasRelayFrame);
-  const showAnyP2P = Boolean(player.camOn && peer && peer.remoteVideoStream && !hasRelayVideo);
-  card.root.classList.toggle('has-video', showAnyP2P);
+  card.root.classList.toggle('has-video', hasP2PVideo);
   card.root.classList.toggle('has-relay-video', hasRelayVideo);
   if (!player.camOn) {
     card.hasRelayFrame = false;
@@ -2105,6 +2154,96 @@ function playBotTone(soundKind = 'phase') {
   }
 }
 
+// Приятный звук входа и выхода игроков в стиле Discord
+function playPresenceSound(kind = 'join') {
+  if (media.deafened) return;
+  const ctx = ensureAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  if (ctx.state !== 'running') return;
+
+  const vol = Math.max(0.03, Math.min(0.24, (media.masterVolume / 100) * 0.16));
+  const now = ctx.currentTime + 0.01;
+  // Discord-like тёплый двухнотный аккорд: вверх при входе, мягко вниз при выходе
+  const notes =
+    kind === 'leave'
+      ? [
+          { f: 659.25, t: 0.0, d: 0.12 },   // E5
+          { f: 493.88, t: 0.095, d: 0.18 }, // B4
+        ]
+      : [
+          { f: 587.33, t: 0.0, d: 0.11 },   // D5
+          { f: 880.0, t: 0.09, d: 0.19 },   // A5
+        ];
+
+  try {
+    const masterGain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(2400, now);
+    filter.Q.setValueAtTime(0.7, now);
+    filter.connect(masterGain);
+
+    let sinkAudioEl = null;
+    if (
+      media.selectedSpeakerId &&
+      supportsSinkId() &&
+      typeof ctx.createMediaStreamDestination === 'function'
+    ) {
+      const dest = ctx.createMediaStreamDestination();
+      masterGain.connect(dest);
+      sinkAudioEl = document.createElement('audio');
+      sinkAudioEl.autoplay = true;
+      sinkAudioEl.playsInline = true;
+      sinkAudioEl.srcObject = dest.stream;
+      document.body.appendChild(sinkAudioEl);
+      applySpeakerSinkToElement(sinkAudioEl);
+      sinkAudioEl.play().catch(() => {});
+      setTimeout(() => {
+        if (sinkAudioEl) {
+          sinkAudioEl.pause();
+          sinkAudioEl.srcObject = null;
+          sinkAudioEl.remove();
+        }
+      }, 520);
+    } else {
+      masterGain.connect(ctx.destination);
+    }
+
+    for (const n of notes) {
+      const oscMain = ctx.createOscillator();
+      const oscWarm = ctx.createOscillator();
+      const noteGain = ctx.createGain();
+      const warmGain = ctx.createGain();
+
+      oscMain.type = 'sine';
+      oscMain.frequency.setValueAtTime(n.f, now + n.t);
+
+      oscWarm.type = 'triangle';
+      oscWarm.frequency.setValueAtTime(n.f * 1.5, now + n.t);
+      warmGain.gain.setValueAtTime(0.14, now + n.t);
+
+      noteGain.gain.setValueAtTime(0.0001, now + n.t);
+      noteGain.gain.exponentialRampToValueAtTime(vol, now + n.t + 0.014);
+      noteGain.gain.exponentialRampToValueAtTime(0.0001, now + n.t + n.d);
+
+      oscMain.connect(noteGain);
+      oscWarm.connect(warmGain);
+      warmGain.connect(noteGain);
+      noteGain.connect(filter);
+
+      oscMain.start(now + n.t);
+      oscWarm.start(now + n.t);
+      oscMain.stop(now + n.t + n.d + 0.03);
+      oscWarm.stop(now + n.t + n.d + 0.03);
+    }
+  } catch {
+    // ignore WebAudio restrictions before user gesture
+  }
+}
+
 let botAudioEl = null;
 
 function ensureBotAudioEl() {
@@ -2187,13 +2326,19 @@ function handleBotSpeechEvent(payload) {
 function enforceGameMediaPolicy(game) {
   const policy = game?.mediaPolicy || null;
   const myId = state.playerId;
+  const gameRunning = Boolean(game && game.active && game.phase !== 'GAME_OVER');
   const isForcedMuted = Boolean(policy && Array.isArray(policy.forcedMutedIds) && policy.forcedMutedIds.includes(myId));
   const isForcedCamHidden = Boolean(
     policy && Array.isArray(policy.forcedCamHiddenIds) && policy.forcedCamHiddenIds.includes(myId)
   );
   const isNight = Boolean(policy && policy.nightMode);
-  const isElimLocked = Boolean(game?.eliminatedInfo?.[myId]?.fullyMuted);
+  const isElimEver = Boolean(game?.active && game.eliminatedInfo?.[myId]?.fullyMuted);
+  const isElimLocked = Boolean(gameRunning && isElimEver);
   const currentSpeakerId = policy ? policy.currentSpeakerId : null;
+
+  if (!game?.active || game.phase === 'ROLE_REVEAL') {
+    media.eliminatedCamShutdownDone = false;
+  }
 
   const prevSpeaker = media.prevSpeakerId;
   const prevNight = media.prevNightMode;
@@ -2221,8 +2366,15 @@ function enforceGameMediaPolicy(game) {
     enableMic({ silentIfDenied: true });
   }
 
-  // 2. Локальная камера
-  if (isElimLocked) {
+  // 2. Локальная камера (приватность выбывших — при выбывании камера выключается
+  // полностью и после окончания партии НЕ включается сама внезапно!)
+  if (isElimEver && !media.eliminatedCamShutdownDone) {
+    media.eliminatedCamShutdownDone = true;
+    media.userWantedCam = false;
+    if (media.camOn || media.videoTrack) {
+      disableCamera();
+    }
+  } else if (isElimLocked) {
     media.userWantedCam = false;
     if (media.camOn || media.videoTrack) {
       disableCamera();
@@ -2232,7 +2384,7 @@ function enforceGameMediaPolicy(game) {
       media.userWantedCam = true;
       disableCamera({ preserveWanted: true });
     }
-  } else if (prevNight && !isNight && media.userWantedCam && !media.camOn) {
+  } else if (prevNight && !isNight && media.userWantedCam && !media.camOn && !isElimEver) {
     enableCamera();
   }
 
@@ -2364,6 +2516,310 @@ function getPhaseDisplayLabel(game) {
     return game.isAutocatastrophe ? 'Автокатастрофа · Голосование' : 'Голосование';
   }
   return PHASE_LABELS[game.phase] || game.phase;
+}
+
+function showPhaseSplash(text, variant = '') {
+  if (!els.phaseSplash || !text) return;
+  clearTimeout(state.splashTimer);
+  els.phaseSplash.classList.add('hidden');
+  void els.phaseSplash.offsetWidth;
+  els.phaseSplash.className = `phase-splash${variant ? ` ${variant}` : ''}`;
+  els.phaseSplash.textContent = text;
+  state.splashTimer = setTimeout(() => {
+    els.phaseSplash.classList.add('hidden');
+  }, 2150);
+}
+
+function syncRoomMoodAndSplash(game) {
+  if (!game || !game.active) {
+    els.roomView.dataset.mood = 'lobby';
+    state.lastSplashKey = '';
+    return;
+  }
+
+  let mood = 'day';
+  if (game.phase === 'GAME_OVER') mood = 'gameover';
+  else if (game.mediaPolicy?.nightMode) mood = 'night';
+  else if (
+    game.phase === 'VOTING_ANNOUNCE' ||
+    game.phase === 'VOTING_CANDIDATE' ||
+    game.phase === 'VOTING_RESULTS' ||
+    game.isAutocatastrophe
+  ) {
+    mood = 'vote';
+  }
+  els.roomView.dataset.mood = mood;
+
+  let splashKey = '';
+  let splashText = '';
+  let splashVariant = '';
+
+  if (game.phase === 'NIGHT_MAFIA') {
+    splashKey = `night_${game.dayNumber}`;
+    splashText = '🌙 Город засыпает';
+    splashVariant = 'is-night';
+  } else if (game.phase === 'MORNING_RESULT') {
+    splashKey = `morning_${game.dayNumber}`;
+    splashText = `☀️ Утро · День ${game.dayNumber}`;
+  } else if (game.phase === 'VOTING_ANNOUNCE') {
+    splashKey = `vote_${game.dayNumber}_${game.isAutocatastrophe ? 'ac' : '1'}`;
+    splashText = game.isAutocatastrophe ? '💥 Автокатастрофа · Повторное голосование' : '⚖️ Голосование';
+  } else if (game.phase === 'GAME_OVER') {
+    splashKey = `gameover_${game.winner}`;
+    splashText = game.winner === 'mafia' ? '🏆 Победа Мафии!' : '🏆 Победа Мирных!';
+    splashVariant = 'is-win';
+  }
+
+  if (splashKey && splashKey !== state.lastSplashKey) {
+    state.lastSplashKey = splashKey;
+    showPhaseSplash(splashText, splashVariant);
+  }
+}
+
+function renderVoteResultsPanel(game) {
+  const vb = game?.active ? game.lastVoteBreakdown : null;
+  if (!vb || state.dismissedVoteBreakdownId === vb.id) {
+    els.voteResultsPanel.classList.add('hidden');
+    if (!vb) state.lastRenderedVoteBreakdownId = null;
+    return;
+  }
+
+  els.voteResultsPanel.classList.remove('hidden');
+  if (state.lastRenderedVoteBreakdownId === vb.id) return;
+  state.lastRenderedVoteBreakdownId = vb.id;
+
+  let title = '📊 Итоги голосования';
+  if (vb.outcome === 'autocatastrophe') {
+    title = `💥 Автокатастрофа! Ничья: №${vb.leaderSeats.join(', №')}`;
+  } else if (vb.outcome === 'eliminated' && vb.leaderSeats.length === 1) {
+    title = `⚖️ Итоги голосования · Выбывает игрок №${vb.leaderSeats[0]}`;
+  } else if (vb.outcome === 'tie_sleep') {
+    title = '🌙 Повторная ничья — никто не выбывает';
+  } else if (vb.outcome === 'no_votes') {
+    title = '🌙 Никто не набрал голосов';
+  }
+  els.voteResultsTitle.textContent = title;
+
+  els.voteResultsBody.innerHTML = '';
+  const denom = Math.max(1, vb.totalVotes || 1);
+
+  for (const cand of vb.candidates || []) {
+    const row = document.createElement('div');
+    row.className = `vote-row${cand.isLeader ? ' is-leader' : ''}`;
+
+    const top = document.createElement('div');
+    top.className = 'vote-row-top';
+
+    const candInfo = document.createElement('div');
+    candInfo.className = 'vote-cand-info';
+    const seatEl = document.createElement('span');
+    seatEl.className = 'vote-cand-seat';
+    seatEl.textContent = `№${cand.seat}`;
+    const nameEl = document.createElement('span');
+    nameEl.textContent = cand.name;
+    candInfo.append(seatEl, nameEl);
+
+    const cntEl = document.createElement('span');
+    cntEl.className = 'vote-count-pill';
+    cntEl.textContent = `${cand.count}`;
+    top.append(candInfo, cntEl);
+
+    const barTrack = document.createElement('div');
+    barTrack.className = 'vote-bar-track';
+    const barFill = document.createElement('div');
+    barFill.className = 'vote-bar-fill';
+    barFill.style.width = `${Math.round((cand.count / denom) * 100)}%`;
+    barTrack.appendChild(barFill);
+
+    const votersList = document.createElement('div');
+    votersList.className = 'vote-voters-list';
+    if (cand.votes && cand.votes.length > 0) {
+      for (const v of cand.votes) {
+        const chip = document.createElement('span');
+        chip.className = `voter-chip${v.isAuto ? ' is-auto' : ''}`;
+        chip.textContent = v.isAuto ? `№${v.seat} ${v.name} (авто)` : `№${v.seat} ${v.name}`;
+        votersList.appendChild(chip);
+      }
+    } else {
+      const none = document.createElement('span');
+      none.className = 'vote-empty-hint';
+      none.textContent = 'Голосов нет';
+      votersList.appendChild(none);
+    }
+
+    row.append(top, barTrack, votersList);
+    els.voteResultsBody.appendChild(row);
+  }
+}
+
+function hideSheriffResultModal() {
+  clearTimeout(state.sheriffModalTimer);
+  state.sheriffModalTimer = null;
+  els.sheriffResultModal.classList.add('hidden');
+}
+
+function renderSheriffCheckModal(game) {
+  if (!game || !game.active || game.myRole?.role !== 'sheriff') {
+    state.lastSheriffCheckCount = 0;
+    hideSheriffResultModal();
+    return;
+  }
+
+  const checks = Array.isArray(game.sheriffChecks) ? game.sheriffChecks : [];
+  if (checks.length > state.lastSheriffCheckCount) {
+    state.lastSheriffCheckCount = checks.length;
+    const latest = checks[checks.length - 1];
+    els.sheriffResultCard.className = `role-reveal-card sheriff-result-card ${
+      latest.isMafia ? 'is-mafia' : 'is-civilian'
+    }`;
+    els.sheriffResultEmblem.textContent = latest.isMafia ? '🔫' : '🕊️';
+    els.sheriffResultTarget.textContent = `Игрок №${latest.seat} · ${latest.name}`;
+    els.sheriffResultVerdict.textContent = latest.isMafia ? 'МАФИЯ!' : 'МИРНЫЙ';
+    els.sheriffResultModal.classList.remove('hidden');
+
+    clearTimeout(state.sheriffModalTimer);
+    state.sheriffModalTimer = setTimeout(() => {
+      hideSheriffResultModal();
+    }, 6500);
+  }
+}
+
+function getCardActionForPlayer(player, game, amHost) {
+  if (!game || !game.active || game.paused || game.phase === 'GAME_OVER') return null;
+
+  // 1. Ночное действие самого игрока (убить / проверить / вылечить кликом по карточке)
+  if (game.nightPrompt) {
+    const np = game.nightPrompt;
+    const target = (np.targets || []).find((t) => t.id === player.id);
+    if (target) {
+      if (np.action === 'mafia_kill') {
+        const myVote = np.mafiaVotes ? np.mafiaVotes[state.playerId] : null;
+        let count = 0;
+        if (np.mafiaVotes) {
+          for (const tid of Object.values(np.mafiaVotes)) {
+            if (tid === player.id) count++;
+          }
+        }
+        return {
+          cls: 'action-kill',
+          label: count > 0 ? `🔫 Цель · ${count}` : '🔫 Убить',
+          selected: myVote === player.id,
+          blocked: false,
+          run: () => runGameAction('night-action', { targetId: player.id }),
+        };
+      }
+      if (np.action === 'sheriff_check') {
+        return {
+          cls: 'action-check',
+          label: '🕵️ Проверить',
+          selected: false,
+          blocked: false,
+          run: () => runGameAction('night-action', { targetId: player.id }),
+        };
+      }
+      if (np.action === 'doctor_heal') {
+        if (target.blocked) {
+          return {
+            cls: 'action-blocked',
+            label: '🚫 Нельзя 2 ночи',
+            selected: false,
+            blocked: true,
+            run: null,
+          };
+        }
+        return {
+          cls: 'action-heal',
+          label: '💉 Вылечить',
+          selected: false,
+          blocked: false,
+          run: () => runGameAction('night-action', { targetId: player.id }),
+        };
+      }
+    }
+  }
+
+  // 2. Голосование кликом по карточке кандидата (скрыто от самого кандидата и уже проголосовавших!)
+  if (game.votingPrompt && game.votingPrompt.canVote && game.votingPrompt.candidateId === player.id) {
+    return {
+      cls: 'action-vote',
+      label: `🗳️ Голосовать за №${player.seat}`,
+      selected: false,
+      blocked: false,
+      run: () => runGameAction('vote', { vote: true }),
+    };
+  }
+
+  // 3. Выставление кандидата кликом по карточке во время своей речи (День 2+)
+  if (game.nominationPrompt) {
+    const target = (game.nominationPrompt.targets || []).find((t) => t.id === player.id);
+    if (target) {
+      return {
+        cls: 'action-nominate',
+        label: `⚖️ Выставить №${player.seat}`,
+        selected: false,
+        blocked: false,
+        run: () => runGameAction('nominate', { targetId: player.id }),
+      };
+    }
+  }
+
+  // 4. Ручное управление за ботов кликом прямо по карточке (только для хоста)
+  if (amHost && game.botControlPrompt) {
+    const bcp = game.botControlPrompt;
+    if (bcp.action === 'bot_night') {
+      const target = (bcp.targets || []).find((t) => t.id === player.id);
+      if (target) {
+        if (target.blocked) {
+          return {
+            cls: 'action-blocked',
+            label: '🚫 Блок (бот)',
+            selected: false,
+            blocked: true,
+            run: null,
+          };
+        }
+        const meta =
+          bcp.nightRole === 'mafia'
+            ? { cls: 'action-kill', label: '🔫 Убить (бот)' }
+            : bcp.nightRole === 'sheriff'
+              ? { cls: 'action-check', label: '🕵️ Проверить (бот)' }
+              : { cls: 'action-heal', label: '💉 Вылечить (бот)' };
+        return {
+          ...meta,
+          selected: false,
+          blocked: false,
+          run: () =>
+            runGameAction('night-action', {
+              asBotId: bcp.botId,
+              targetId: player.id,
+              confirm: true,
+            }),
+        };
+      }
+    } else if ((bcp.action === 'bot_speech' && bcp.canNominate) || bcp.action === 'bot_nominate_prompt') {
+      const target = (bcp.targets || []).find((t) => t.id === player.id);
+      if (target) {
+        return {
+          cls: 'action-nominate',
+          label: `⚖️ Выставить (бот №${bcp.seat})`,
+          selected: false,
+          blocked: false,
+          run: () => runGameAction('nominate', { asBotId: bcp.botId, targetId: player.id }),
+        };
+      }
+    } else if (bcp.action === 'bot_vote' && bcp.candidateId === player.id && bcp.bots?.length > 0) {
+      const nextBot = bcp.bots[0];
+      return {
+        cls: 'action-vote',
+        label: `🗳️ Голос бота №${nextBot.seat}`,
+        selected: false,
+        blocked: false,
+        run: () => runGameAction('vote', { asBotId: nextBot.id, vote: true }),
+      };
+    }
+  }
+
+  return null;
 }
 
 function renderRoleSecretCard(game) {
@@ -2956,9 +3412,12 @@ function renderGameUI(room) {
     state.swapSourceId = null;
   }
 
+  syncRoomMoodAndSplash(game);
   renderRoleSecretCard(game);
   renderCornerRoleWidget(game);
   renderRoleRevealModal(game);
+  renderVoteResultsPanel(game);
+  renderSheriffCheckModal(game);
   renderGameActionBar(game, amHost);
   updatePhaseTimerDisplay();
   enforceGameMediaPolicy(game);
@@ -3001,6 +3460,20 @@ function createCardElements(player) {
   videoEl.autoplay = true;
   videoEl.playsInline = true;
   videoEl.muted = true;
+  videoEl.setAttribute('autoplay', '');
+  videoEl.setAttribute('playsinline', '');
+  videoEl.setAttribute('webkit-playsinline', '');
+  videoEl.setAttribute('muted', '');
+  if (!isMe && !isBot) {
+    const onVideoReady = () => {
+      if (videoEl.paused) videoEl.play().catch(() => {});
+      syncRemoteCardVideo(player.id);
+    };
+    videoEl.addEventListener('loadedmetadata', onVideoReady);
+    videoEl.addEventListener('loadeddata', onVideoReady);
+    videoEl.addEventListener('playing', onVideoReady);
+    videoEl.addEventListener('resize', onVideoReady);
+  }
 
   let relayImgEl = null;
   if (!isMe && !isBot) {
@@ -3029,6 +3502,13 @@ function createCardElements(player) {
   elimStamp.className = 'overlay-stamp';
   elimStamp.textContent = 'УБИТ';
   eliminatedOverlay.appendChild(elimStamp);
+
+  // Интерактивный оверлей прямого действия по клику/тапу на карточке
+  const actionOverlay = document.createElement('div');
+  actionOverlay.className = 'card-action-overlay hidden';
+  const actionPill = document.createElement('span');
+  actionPill.className = 'card-action-pill';
+  actionOverlay.appendChild(actionPill);
 
   const topBar = document.createElement('div');
   topBar.className = 'peer-top-bar';
@@ -3097,7 +3577,24 @@ function createCardElements(player) {
   });
   topActions.appendChild(pinBtn);
 
-  root.addEventListener('dblclick', () => togglePinPlayer(player.id));
+  root.addEventListener('dblclick', () => {
+    const cardRef = cardsById.get(player.id);
+    if (cardRef && cardRef.currentAction) return;
+    togglePinPlayer(player.id);
+  });
+
+  root.addEventListener('click', (ev) => {
+    if (ev.target && ev.target.closest('button, input, label, select')) return;
+    const cardRef = cardsById.get(player.id);
+    if (!cardRef || !cardRef.currentAction) return;
+    if (cardRef.currentAction.blocked) {
+      showToast('Нельзя лечить одного и того же игрока две ночи подряд.');
+      return;
+    }
+    if (typeof cardRef.currentAction.run === 'function') {
+      cardRef.currentAction.run();
+    }
+  });
 
   // Drag-and-Drop перестановка мест для хоста
   root.addEventListener('dragstart', (ev) => {
@@ -3231,7 +3728,7 @@ function createCardElements(player) {
 
   root.append(videoEl);
   if (relayImgEl) root.append(relayImgEl);
-  root.append(avatarStage, nightOverlay, eliminatedOverlay, topBar, bottomBar);
+  root.append(avatarStage, nightOverlay, eliminatedOverlay, actionOverlay, topBar, bottomBar);
 
   return {
     id: player.id,
@@ -3243,6 +3740,9 @@ function createCardElements(player) {
     hasRelayFrame: false,
     avatarCircle,
     elimStamp,
+    actionOverlay,
+    actionPill,
+    currentAction: null,
     seatPill,
     hostPill,
     botPill,
@@ -3307,7 +3807,8 @@ function renderRoom() {
     }
   }
 
-  els.stageGrid.dataset.count = String(Math.min(12, Math.max(1, room.players.length)));
+  els.stageGrid.dataset.count = String(Math.min(20, Math.max(1, room.players.length)));
+  els.stageGrid.classList.toggle('has-pinned', Boolean(state.pinnedPlayerId));
 
   if (state.pinnedPlayerId && !currentIds.has(state.pinnedPlayerId)) {
     state.pinnedPlayerId = null;
@@ -3330,7 +3831,7 @@ function renderRoom() {
     const isMe = player.id === state.playerId;
     const isBot = Boolean(player.isBot);
     const elim = game?.active ? game.eliminatedInfo?.[player.id] : null;
-    const isElimLocked = Boolean(elim && elim.fullyMuted);
+    const isElimLocked = Boolean(gameRunning && elim && elim.fullyMuted);
     const isNightHidden = Boolean(gameRunning && policy?.nightMode && !isElimLocked);
     const isCurrentSpeaker = Boolean(gameRunning && game.currentSpeakerId === player.id);
     const isForcedMuted = Boolean(policy && policy.forcedMutedIds.includes(player.id));
@@ -3348,6 +3849,29 @@ function renderRoom() {
 
     if (isElimLocked) {
       card.elimStamp.textContent = elim.reason === 'night' ? 'УБИТ' : 'ВЫБЫЛ';
+    }
+
+    // Прямые клик-действия на карточке (убить / вылечить / проверить / выставить / голосовать)
+    const cardAction = getCardActionForPlayer(player, game, amHost);
+    card.currentAction = cardAction;
+    card.root.classList.remove(
+      'is-actionable',
+      'action-kill',
+      'action-heal',
+      'action-check',
+      'action-nominate',
+      'action-vote',
+      'action-selected',
+      'action-blocked'
+    );
+    if (cardAction) {
+      card.root.classList.add(cardAction.cls);
+      if (!cardAction.blocked) card.root.classList.add('is-actionable');
+      if (cardAction.selected) card.root.classList.add('action-selected');
+      card.actionPill.textContent = cardAction.label;
+      card.actionOverlay.classList.remove('hidden');
+    } else {
+      card.actionOverlay.classList.add('hidden');
     }
 
     if (!player.connected || isForcedMuted || (isMe ? !media.micOn : !player.micOn)) {
@@ -3396,37 +3920,42 @@ function renderRoom() {
   updateDockControls();
   syncPeersWithRoom(room);
 
-  const shouldStickBottom =
-    els.chatMessages.scrollHeight - els.chatMessages.scrollTop - els.chatMessages.clientHeight < 44;
-  els.chatMessages.innerHTML = '';
-  for (const msg of room.messages) {
-    const item = document.createElement('div');
-    item.className = `msg-item${msg.type === 'system' ? ' msg-system' : ''}`;
+  const lastMsg = room.messages[room.messages.length - 1];
+  const chatKey = `${room.messages.length}:${lastMsg ? lastMsg.id : ''}`;
+  if (chatKey !== state.lastChatKey) {
+    state.lastChatKey = chatKey;
+    const shouldStickBottom =
+      els.chatMessages.scrollHeight - els.chatMessages.scrollTop - els.chatMessages.clientHeight < 44;
+    els.chatMessages.innerHTML = '';
+    for (const msg of room.messages) {
+      const item = document.createElement('div');
+      item.className = `msg-item${msg.type === 'system' ? ' msg-system' : ''}`;
 
-    if (msg.ts) {
-      const timeSpan = document.createElement('span');
-      timeSpan.className = 'msg-time';
-      const d = new Date(msg.ts);
-      timeSpan.textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-      item.appendChild(timeSpan);
-    }
+      if (msg.ts) {
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'msg-time';
+        const d = new Date(msg.ts);
+        timeSpan.textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+        item.appendChild(timeSpan);
+      }
 
-    if (msg.type === 'system') {
-      const span = document.createElement('span');
-      span.textContent = msg.text;
-      item.appendChild(span);
-    } else {
-      const author = document.createElement('span');
-      author.className = 'msg-author';
-      author.textContent = `${msg.isHost ? '👑 ' : ''}${msg.author}:`;
-      const body = document.createElement('span');
-      body.textContent = msg.text;
-      item.append(author, body);
+      if (msg.type === 'system') {
+        const span = document.createElement('span');
+        span.textContent = msg.text;
+        item.appendChild(span);
+      } else {
+        const author = document.createElement('span');
+        author.className = 'msg-author';
+        author.textContent = `${msg.isHost ? '👑 ' : ''}${msg.author}:`;
+        const body = document.createElement('span');
+        body.textContent = msg.text;
+        item.append(author, body);
+      }
+      els.chatMessages.appendChild(item);
     }
-    els.chatMessages.appendChild(item);
-  }
-  if (shouldStickBottom) {
-    els.chatMessages.scrollTop = els.chatMessages.scrollHeight;
+    if (shouldStickBottom) {
+      els.chatMessages.scrollTop = els.chatMessages.scrollHeight;
+    }
   }
 
   const msgCount = room.messages.length;
@@ -3451,6 +3980,34 @@ function applyRoomSnapshot(nextRoom, nextVersion = null) {
   const ver = Number(nextVersion ?? nextRoom.version ?? 0);
   if (ver && state.roomVersion && ver < state.roomVersion) return;
   if (ver) state.roomVersion = ver;
+
+  // Звуковое оповещение в стиле Discord, когда кто-то входит или выходит из комнаты
+  const nextPlayerIds = new Set((nextRoom.players || []).map((p) => p.id));
+  if (state.knownPlayerIds instanceof Set) {
+    let someoneJoined = false;
+    let someoneLeft = false;
+    for (const pid of nextPlayerIds) {
+      if (pid !== state.playerId && !state.knownPlayerIds.has(pid)) {
+        someoneJoined = true;
+        break;
+      }
+    }
+    if (!someoneJoined) {
+      for (const pid of state.knownPlayerIds) {
+        if (pid !== state.playerId && !nextPlayerIds.has(pid)) {
+          someoneLeft = true;
+          break;
+        }
+      }
+    }
+    if (someoneJoined) {
+      playPresenceSound('join');
+    } else if (someoneLeft) {
+      playPresenceSound('leave');
+    }
+  }
+  state.knownPlayerIds = nextPlayerIds;
+
   state.room = nextRoom;
 
   // Fallback TTS if a bot-speech WS event was missed during HTTP sync poll
@@ -3675,7 +4232,15 @@ async function enterRoom(data, { autoEnableMic = false } = {}) {
   state.token = data.token;
   state.roomVersion = Number(data.room?.version || 0);
   state.room = data.room;
+  state.knownPlayerIds = new Set((data.room?.players || []).map((p) => p.id));
   state.lastSpokenSpeechId = Number(data.room?.game?.lastBotSpeechId || 0);
+  state.lastSheriffCheckCount = Array.isArray(data.room?.game?.sheriffChecks)
+    ? data.room.game.sheriffChecks.length
+    : 0;
+  state.lastChatKey = '';
+  state.lastSplashKey = '';
+  state.dismissedVoteBreakdownId = null;
+  state.lastRenderedVoteBreakdownId = null;
   state.roleBlurred = false;
   state.swapSourceId = null;
   state.dragSourceId = null;
@@ -3693,6 +4258,7 @@ async function enterRoom(data, { autoEnableMic = false } = {}) {
   startSyncPollLoop();
   startPhaseTimerLoop();
   renderRoom();
+  playPresenceSound('join');
   startVadLoop();
   startMeshWatchdog();
   refreshDeviceLists();
@@ -3722,10 +4288,17 @@ function exitRoomLocal() {
   state.token = null;
   state.room = null;
   state.roomVersion = 0;
+  state.knownPlayerIds = null;
   state.pinnedPlayerId = null;
   state.lastSeenMsgCount = 0;
   state.unreadChatCount = 0;
   state.lastSpokenSpeechId = 0;
+  state.lastSheriffCheckCount = 0;
+  state.lastChatKey = '';
+  state.lastSplashKey = '';
+  state.dismissedVoteBreakdownId = null;
+  state.lastRenderedVoteBreakdownId = null;
+  hideSheriffResultModal();
   state.roleBlurred = false;
   state.swapSourceId = null;
   state.dragSourceId = null;
@@ -3735,6 +4308,8 @@ function exitRoomLocal() {
 
   els.botBanner.classList.add('hidden');
   els.gameActionBar.classList.add('hidden');
+  els.voteResultsPanel.classList.add('hidden');
+  els.phaseSplash.classList.add('hidden');
   els.roleSecretCard.classList.add('hidden');
   els.cornerRoleWidget.classList.add('hidden');
   els.roleRevealModal.classList.add('hidden');
@@ -4101,6 +4676,12 @@ els.skipPhaseBtn.addEventListener('click', () => runGameAction('skip'));
 els.stopGameBtn.addEventListener('click', () => runGameAction('stop'));
 els.toggleBotModeBtn.addEventListener('click', () => runGameAction('toggle-bot-control'));
 els.acceptRoleBtn.addEventListener('click', () => runGameAction('accept-role'));
+els.closeVoteResultsBtn.addEventListener('click', () => {
+  const vb = state.room?.game?.lastVoteBreakdown;
+  if (vb) state.dismissedVoteBreakdownId = vb.id;
+  els.voteResultsPanel.classList.add('hidden');
+});
+els.closeSheriffResultBtn.addEventListener('click', hideSheriffResultModal);
 
 els.botVoiceToggleBtn.addEventListener('click', () => {
   state.botVoiceEnabled = !state.botVoiceEnabled;
@@ -4206,3 +4787,23 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
     }
   }
 })();
+
+// Автовосстановление видео и звука при возвращении на вкладку (особенно на телефонах)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !state.room) return;
+  if (media.audioCtx && media.audioCtx.state === 'suspended') {
+    media.audioCtx.resume().catch(() => {});
+  }
+  const myCard = cardsById.get(state.playerId);
+  if (myCard && myCard.videoEl && myCard.videoEl.srcObject && myCard.videoEl.paused) {
+    myCard.videoEl.play().catch(() => {});
+  }
+  for (const p of state.room.players) {
+    if (p.id === state.playerId || p.isBot) continue;
+    const card = cardsById.get(p.id);
+    if (card && card.videoEl && card.videoEl.srcObject && card.videoEl.paused) {
+      card.videoEl.play().catch(() => {});
+    }
+    syncRemoteCardVideo(p.id);
+  }
+});
