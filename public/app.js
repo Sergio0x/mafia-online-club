@@ -1,5 +1,12 @@
 const SESSION_KEY = 'mafia_online_session_v1';
 const PREFS_KEY = 'mafia_online_media_prefs_v1';
+const CUSTOM_BG_KEY = 'mafia_online_custom_bg_v1';
+
+const BG_PRESET_URLS = {
+  'mafia-club': '/img/bg-mafia-club.jpg',
+  'noir-city': '/img/bg-noir-city.jpg',
+  'neon-studio': '/img/bg-neon-studio.jpg',
+};
 
 const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -64,12 +71,21 @@ function loadMediaPrefs() {
     videoFps: '24',
     mirrorSelf: true,
     botVoiceEnabled: true,
+    bgMode: 'none',
   };
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     return raw ? { ...defaults, ...JSON.parse(raw) } : defaults;
   } catch {
     return defaults;
+  }
+}
+
+function loadCustomBgDataUrl() {
+  try {
+    return localStorage.getItem(CUSTOM_BG_KEY) || '';
+  } catch {
+    return '';
   }
 }
 
@@ -136,9 +152,13 @@ const media = {
   videoQuality: String(initialPrefs.videoQuality || '480'),
   videoFps: String(initialPrefs.videoFps || '24'),
   mirrorSelf: initialPrefs.mirrorSelf !== false,
+  bgMode: String(initialPrefs.bgMode || 'none'),
+  customBgDataUrl: loadCustomBgDataUrl(),
   audioTrack: null,
+  rawVideoTrack: null,
   videoTrack: null,
   localVideoStream: null,
+  previewRawTrack: null,
   previewTrack: null,
   previewStream: null,
   loopbackActive: false,
@@ -252,6 +272,10 @@ const els = {
   videoQualitySelect: document.getElementById('videoQualitySelect'),
   videoFpsSelect: document.getElementById('videoFpsSelect'),
   mirrorSelfToggle: document.getElementById('mirrorSelfToggle'),
+  bgPickerGrid: document.getElementById('bgPickerGrid'),
+  bgStatusText: document.getElementById('bgStatusText'),
+  customBgTileBtn: document.getElementById('customBgTileBtn'),
+  customBgInput: document.getElementById('customBgInput'),
   camPreviewVideo: document.getElementById('camPreviewVideo'),
   camPreviewPlaceholder: document.getElementById('camPreviewPlaceholder'),
   previewCamBtn: document.getElementById('previewCamBtn'),
@@ -308,10 +332,48 @@ function saveMediaPrefs() {
         videoFps: media.videoFps,
         mirrorSelf: media.mirrorSelf,
         botVoiceEnabled: state.botVoiceEnabled,
+        bgMode: media.bgMode,
       })
     );
   } catch {
     // ignore storage errors
+  }
+}
+
+function saveCustomBgDataUrl(dataUrl) {
+  try {
+    if (dataUrl) localStorage.setItem(CUSTOM_BG_KEY, dataUrl);
+    else localStorage.removeItem(CUSTOM_BG_KEY);
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function setBgStatusText(text) {
+  if (!els.bgStatusText) return;
+  if (!text) {
+    els.bgStatusText.classList.add('hidden');
+    els.bgStatusText.textContent = '';
+  } else {
+    els.bgStatusText.textContent = text;
+    els.bgStatusText.classList.remove('hidden');
+  }
+}
+
+function syncBgPickerUI() {
+  if (!els.bgPickerGrid) return;
+  const tiles = els.bgPickerGrid.querySelectorAll('.bg-tile');
+  for (const btn of tiles) {
+    btn.classList.toggle('is-active', btn.dataset.bg === media.bgMode);
+  }
+  if (els.customBgTileBtn) {
+    if (media.customBgDataUrl) {
+      els.customBgTileBtn.style.backgroundImage = `url("${media.customBgDataUrl}")`;
+      els.customBgTileBtn.classList.add('has-custom-img');
+    } else {
+      els.customBgTileBtn.style.backgroundImage = '';
+      els.customBgTileBtn.classList.remove('has-custom-img');
+    }
   }
 }
 
@@ -331,6 +393,10 @@ function applyPrefsToSettingsUI() {
   els.videoQualitySelect.value = media.videoQuality;
   els.videoFpsSelect.value = media.videoFps;
   els.mirrorSelfToggle.checked = media.mirrorSelf;
+  if (media.bgMode === 'custom' && !media.customBgDataUrl) {
+    media.bgMode = 'none';
+  }
+  syncBgPickerUI();
   updateBotVoiceButtonUI();
 }
 
@@ -1033,12 +1099,160 @@ async function toggleMic() {
   }
 }
 
-function stopCameraPreview() {
-  if (media.previewTrack) {
-    media.previewTrack.stop();
-    media.previewTrack = null;
+function resolveBgImageUrl(mode) {
+  if (mode === 'custom') return media.customBgDataUrl || '';
+  return BG_PRESET_URLS[mode] || '';
+}
+
+async function buildActiveVideoTrack(rawTrack) {
+  const mode = media.bgMode || 'none';
+  if (mode === 'none' || !window.VirtualBgEngine || !window.VirtualBgEngine.isSupported()) {
+    if (window.VirtualBgEngine) window.VirtualBgEngine.stop();
+    setBgStatusText('');
+    return rawTrack;
   }
+  const imageUrl = resolveBgImageUrl(mode);
+  try {
+    const res = await window.VirtualBgEngine.start({
+      rawTrack,
+      mode,
+      imageUrl,
+      fps: Number(media.videoFps) || 24,
+      onStatus: setBgStatusText,
+    });
+    return res.processedTrack || rawTrack;
+  } catch (err) {
+    setBgStatusText('');
+    showToast(`Фон камеры недоступен: ${err.message || 'включена обычная камера'}`);
+    media.bgMode = 'none';
+    saveMediaPrefs();
+    syncBgPickerUI();
+    return rawTrack;
+  }
+}
+
+async function applyVirtualBgSelection(nextMode) {
+  if (nextMode === 'custom' && !media.customBgDataUrl) {
+    if (els.customBgInput) els.customBgInput.click();
+    return;
+  }
+  media.bgMode = nextMode || 'none';
+  saveMediaPrefs();
+  syncBgPickerUI();
+
+  const imageUrl = resolveBgImageUrl(media.bgMode);
+
+  // 1. Если камера уже включена в комнате — меняем фон на лету без обрыва WebRTC!
+  if (media.camOn && media.rawVideoTrack && media.rawVideoTrack.readyState === 'live') {
+    if (
+      media.bgMode !== 'none' &&
+      window.VirtualBgEngine &&
+      window.VirtualBgEngine.isActive()
+    ) {
+      try {
+        await window.VirtualBgEngine.setEffect({
+          mode: media.bgMode,
+          imageUrl,
+          onStatus: setBgStatusText,
+        });
+        setBgStatusText('');
+        showToast('Фон камеры обновлён');
+        return;
+      } catch {
+        // перезапустим конвейер ниже
+      }
+    }
+
+    const outTrack = await buildActiveVideoTrack(media.rawVideoTrack);
+    if (media.videoTrack && media.videoTrack !== media.rawVideoTrack && media.videoTrack !== outTrack) {
+      try { media.videoTrack.stop(); } catch {}
+    }
+    media.videoTrack = outTrack;
+    media.localVideoStream = new MediaStream([outTrack]);
+    await applyTrackToAllPeers('video', outTrack);
+    await applyAllVideoSenderParams();
+    updateDockControls();
+    syncRelaySenders();
+    showToast(media.bgMode === 'none' ? 'Виртуальный фон отключён' : 'Фон камеры применён');
+    return;
+  }
+
+  // 2. Если открыт предпросмотр камеры — сразу показываем фон там
+  if (media.previewRawTrack && media.previewRawTrack.readyState === 'live') {
+    if (
+      media.bgMode !== 'none' &&
+      window.VirtualBgEngine &&
+      window.VirtualBgEngine.isActive()
+    ) {
+      try {
+        await window.VirtualBgEngine.setEffect({
+          mode: media.bgMode,
+          imageUrl,
+          onStatus: setBgStatusText,
+        });
+        setBgStatusText('');
+        return;
+      } catch {}
+    }
+
+    const outTrack = await buildActiveVideoTrack(media.previewRawTrack);
+    if (media.previewTrack && media.previewTrack !== media.previewRawTrack && media.previewTrack !== outTrack) {
+      try { media.previewTrack.stop(); } catch {}
+    }
+    media.previewTrack = outTrack;
+    media.previewStream = new MediaStream([outTrack]);
+    syncCameraPreviewUI();
+    return;
+  }
+
+  // 3. Камера и предпросмотр выключены — подсказываем, что фон сохранён
+  showToast(
+    media.bgMode === 'none'
+      ? 'Фон отключён — будет обычная камера'
+      : 'Фон выбран! Нажмите «Проверить камеру» или включите камеру'
+  );
+}
+
+function loadCustomBackgroundFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const maxW = 1024;
+      const scale = Math.min(1, maxW / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+      const w = Math.max(160, Math.round(img.naturalWidth * scale));
+      const h = Math.max(120, Math.round(img.naturalHeight * scale));
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      const dataUrl = c.toDataURL('image/jpeg', 0.82);
+      media.customBgDataUrl = dataUrl;
+      saveCustomBgDataUrl(dataUrl);
+      applyVirtualBgSelection('custom');
+    };
+    img.onerror = () => showToast('Не удалось прочитать картинку.');
+    img.src = String(reader.result || '');
+  };
+  reader.readAsDataURL(file);
+}
+
+function stopCameraPreview() {
+  if (!media.camOn && window.VirtualBgEngine) {
+    window.VirtualBgEngine.stop();
+  }
+  if (media.previewTrack && media.previewTrack !== media.previewRawTrack) {
+    try { media.previewTrack.stop(); } catch {}
+  }
+  if (media.previewRawTrack) {
+    try { media.previewRawTrack.stop(); } catch {}
+    media.previewRawTrack = null;
+  }
+  media.previewTrack = null;
   media.previewStream = null;
+  setBgStatusText('');
   syncCameraPreviewUI();
 }
 
@@ -1049,9 +1263,11 @@ async function startCameraPreview() {
   }
   stopCameraPreview();
   try {
-    const track = await acquireCamTrack(media.selectedCamId);
-    media.previewTrack = track;
-    media.previewStream = new MediaStream([track]);
+    const rawTrack = await acquireCamTrack(media.selectedCamId);
+    media.previewRawTrack = rawTrack;
+    const outTrack = await buildActiveVideoTrack(rawTrack);
+    media.previewTrack = outTrack;
+    media.previewStream = new MediaStream([outTrack]);
     await refreshDeviceLists();
     syncCameraPreviewUI();
   } catch (err) {
@@ -1081,23 +1297,32 @@ async function enableCamera({ forceNewTrack = false } = {}) {
   }
 
   try {
-    const newTrack = await acquireCamTrack(media.selectedCamId);
+    const rawTrack = await acquireCamTrack(media.selectedCamId);
 
-    if (media.videoTrack) {
-      media.videoTrack.stop();
+    if (window.VirtualBgEngine) {
+      window.VirtualBgEngine.stop();
+    }
+    if (media.videoTrack && media.videoTrack !== media.rawVideoTrack) {
+      try { media.videoTrack.stop(); } catch {}
+    }
+    if (media.rawVideoTrack) {
+      media.rawVideoTrack.onended = null;
+      try { media.rawVideoTrack.stop(); } catch {}
     }
 
-    media.videoTrack = newTrack;
-    media.localVideoStream = new MediaStream([newTrack]);
+    media.rawVideoTrack = rawTrack;
+    const outTrack = await buildActiveVideoTrack(rawTrack);
+    media.videoTrack = outTrack;
+    media.localVideoStream = new MediaStream([outTrack]);
     media.camOn = true;
 
-    newTrack.onended = () => {
-      if (media.videoTrack === newTrack) {
+    rawTrack.onended = () => {
+      if (media.rawVideoTrack === rawTrack) {
         disableCamera();
       }
     };
 
-    await applyTrackToAllPeers('video', newTrack);
+    await applyTrackToAllPeers('video', outTrack);
     await applyAllVideoSenderParams();
     for (const peer of peers.values()) {
       if (!peer.sentVideoOnce && peer.pc.signalingState === 'stable') {
@@ -1122,13 +1347,22 @@ async function disableCamera({ preserveWanted = false } = {}) {
   if (!preserveWanted) {
     media.userWantedCam = false;
   }
-  if (media.videoTrack) {
-    media.videoTrack.onended = null;
-    media.videoTrack.stop();
-    media.videoTrack = null;
+  if (window.VirtualBgEngine) {
+    window.VirtualBgEngine.stop();
   }
+  if (media.videoTrack && media.videoTrack !== media.rawVideoTrack) {
+    media.videoTrack.onended = null;
+    try { media.videoTrack.stop(); } catch {}
+  }
+  if (media.rawVideoTrack) {
+    media.rawVideoTrack.onended = null;
+    try { media.rawVideoTrack.stop(); } catch {}
+    media.rawVideoTrack = null;
+  }
+  media.videoTrack = null;
   media.localVideoStream = null;
   media.camOn = false;
+  setBgStatusText('');
   await applyTrackToAllPeers('video', null);
   updateDockControls();
   await syncMediaStateToServer();
@@ -1257,15 +1491,23 @@ async function playSpeakerTestChime() {
 function stopLocalMedia() {
   stopMicLoopback();
   stopCameraPreview();
+  if (window.VirtualBgEngine) {
+    window.VirtualBgEngine.stop();
+  }
   if (media.audioTrack) {
     media.audioTrack.stop();
     media.audioTrack = null;
   }
-  if (media.videoTrack) {
+  if (media.videoTrack && media.videoTrack !== media.rawVideoTrack) {
     media.videoTrack.onended = null;
-    media.videoTrack.stop();
-    media.videoTrack = null;
+    try { media.videoTrack.stop(); } catch {}
   }
+  if (media.rawVideoTrack) {
+    media.rawVideoTrack.onended = null;
+    try { media.rawVideoTrack.stop(); } catch {}
+    media.rawVideoTrack = null;
+  }
+  media.videoTrack = null;
   if (media.localAnalyser?.source) {
     try { media.localAnalyser.source.disconnect(); } catch {}
   }
@@ -4632,6 +4874,29 @@ els.previewCamBtn.addEventListener('click', () => {
     startCameraPreview();
   }
 });
+
+if (els.bgPickerGrid) {
+  els.bgPickerGrid.addEventListener('click', (ev) => {
+    const tile = ev.target && ev.target.closest('.bg-tile');
+    if (!tile) return;
+    const mode = tile.dataset.bg;
+    if (!mode) return;
+    if (mode === 'custom' && media.bgMode === 'custom') {
+      // Повторный клик по «Своё фото» позволяет выбрать другую картинку
+      if (els.customBgInput) els.customBgInput.click();
+      return;
+    }
+    applyVirtualBgSelection(mode);
+  });
+}
+
+if (els.customBgInput) {
+  els.customBgInput.addEventListener('change', () => {
+    const file = els.customBgInput.files && els.customBgInput.files[0];
+    els.customBgInput.value = '';
+    if (file) loadCustomBackgroundFile(file);
+  });
+}
 
 els.audioUnlockBtn.addEventListener('click', unlockAllRemoteAudio);
 document.addEventListener('pointerdown', () => {

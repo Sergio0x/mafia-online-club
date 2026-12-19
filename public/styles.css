@@ -1868,14 +1868,108 @@ input:focus, select:focus {
   bottom: 72px;
   left: 50%;
   transform: translateX(-50%);
-  width: min(460px, calc(100% - 24px));
-  max-height: calc(100vh - 150px);
+  width: min(490px, calc(100% - 24px));
+  max-height: calc(100vh - 140px);
   overflow-y: auto;
   background: #141720;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 14px;
   box-shadow: 0 22px 56px rgba(0, 0, 0, 0.72);
   z-index: 30;
+}
+
+/* ---------- Discord-style Virtual Camera Background Picker ---------- */
+.bg-picker-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bg-status-text {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #fde68a;
+}
+
+.bg-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.bg-tile {
+  position: relative;
+  height: 56px;
+  border-radius: 9px;
+  border: 1.5px solid rgba(255, 255, 255, 0.12);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.02));
+  color: #f1f5f9;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
+  padding: 4px;
+  transition: transform 0.12s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.bg-tile:hover {
+  transform: translateY(-1px);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.bg-tile.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.36);
+}
+
+.bg-tile-icon {
+  font-size: 1.15rem;
+  line-height: 1;
+}
+
+.bg-tile-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.bg-tile-img {
+  background-size: cover;
+  background-position: center;
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.bg-tile-img .bg-tile-label {
+  width: 100%;
+  padding: 2px 4px;
+  background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.82));
+  text-align: center;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.bg-tile-custom.has-custom-img {
+  background-size: cover;
+  background-position: center;
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.bg-tile-custom.has-custom-img .bg-tile-icon {
+  display: none;
+}
+
+.bg-tile-custom.has-custom-img .bg-tile-label {
+  width: 100%;
+  padding: 2px 4px;
+  background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.82));
+  text-align: center;
 }
 
 .popover-header {

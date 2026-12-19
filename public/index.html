@@ -269,6 +269,41 @@
                 <input id="mirrorSelfToggle" type="checkbox" checked />
               </label>
 
+              <div class="bg-picker-section">
+                <div class="label-row">
+                  <label>Фон камеры (размытие или картинка)</label>
+                  <span id="bgStatusText" class="bg-status-text hidden"></span>
+                </div>
+                <div id="bgPickerGrid" class="bg-picker-grid">
+                  <button class="bg-tile is-active" type="button" data-bg="none" title="Без фона (обычная камера)">
+                    <span class="bg-tile-icon">🚫</span>
+                    <span class="bg-tile-label">Нет</span>
+                  </button>
+                  <button class="bg-tile" type="button" data-bg="blur-soft" title="Лёгкое размытие фона">
+                    <span class="bg-tile-icon">💧</span>
+                    <span class="bg-tile-label">Размытие</span>
+                  </button>
+                  <button class="bg-tile" type="button" data-bg="blur-strong" title="Сильное размытие фона">
+                    <span class="bg-tile-icon">🌫️</span>
+                    <span class="bg-tile-label">Сильное</span>
+                  </button>
+                  <button class="bg-tile bg-tile-img" type="button" data-bg="mafia-club" style="background-image:url('/img/bg-mafia-club.jpg')" title="Клуб Мафии">
+                    <span class="bg-tile-label">🎩 Клуб</span>
+                  </button>
+                  <button class="bg-tile bg-tile-img" type="button" data-bg="noir-city" style="background-image:url('/img/bg-noir-city.jpg')" title="Ночной город">
+                    <span class="bg-tile-label">🌃 Ночь</span>
+                  </button>
+                  <button class="bg-tile bg-tile-img" type="button" data-bg="neon-studio" style="background-image:url('/img/bg-neon-studio.jpg')" title="Неон-студия">
+                    <span class="bg-tile-label">🎮 Студия</span>
+                  </button>
+                  <button id="customBgTileBtn" class="bg-tile bg-tile-custom" type="button" data-bg="custom" title="Загрузить свою картинку на фон">
+                    <span class="bg-tile-icon">🖼️</span>
+                    <span class="bg-tile-label">Своё фото</span>
+                  </button>
+                </div>
+                <input id="customBgInput" type="file" accept="image/*" class="hidden" />
+              </div>
+
               <div class="cam-preview-box">
                 <video id="camPreviewVideo" autoplay playsinline muted></video>
                 <span id="camPreviewPlaceholder" class="cam-preview-placeholder">Предпросмотр выключен</span>
@@ -312,7 +347,7 @@
                 <span class="dock-icon">📷</span>
                 <span class="dock-label">Камера</span>
               </button>
-              <button id="camMenuBtn" class="dock-caret-btn" title="Выбрать камеру">▾</button>
+              <button id="camMenuBtn" class="dock-caret-btn" title="Настройки камеры и фона">▾</button>
             </div>
 
             <div class="dock-split-btn">
@@ -492,6 +527,7 @@
   </section>
 
   <div id="toast" class="toast hidden"></div>
+  <script src="/virtualBg.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
