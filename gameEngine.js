@@ -123,6 +123,7 @@ class MafiaGameEngine {
 
     this.botTimers = new Set();
     this.speechSeq = 0;
+    this.softMuteSeq = 0;
     this.opSeq = 0;
     this.resetToLobby(false);
   }
@@ -466,6 +467,7 @@ class MafiaGameEngine {
       lastWordPlayerId: null,
       lastWordReason: null,
       lastWordAfter: null,
+      softMuteEvent: null,
       roles: new Map(),
       aliveIds: new Set(),
       eliminatedInfo: {},
@@ -525,6 +527,28 @@ class MafiaGameEngine {
     );
   }
 
+  /**
+   * Мягкий мьют (Soft Mute): автоматически выключает микрофон игрокам на клиенте,
+   * но НЕ блокирует кнопку микрофона днём — игрок может вручную включить его обратно в любой момент.
+   */
+  emitSoftMute({ exceptId = null, targetIds = null } = {}) {
+    this.softMuteSeq += 1;
+    const ids = Array.isArray(targetIds)
+      ? targetIds.filter(Boolean)
+      : this.getOrderedPlayers()
+          .filter((p) => p.id !== exceptId)
+          .map((p) => p.id);
+    this.state.softMuteEvent = {
+      seq: this.softMuteSeq,
+      targetIds: ids,
+      exceptId: exceptId || null,
+    };
+    for (const pid of ids) {
+      const p = this.room.players.get(pid);
+      if (p && !p.isBot) p.micOn = false;
+    }
+  }
+
   getMediaPolicy() {
     const st = this.state;
     const allIds = Array.from(this.room.players.keys());
@@ -538,57 +562,42 @@ class MafiaGameEngine {
         currentSpeakerId: null,
         forcedMutedIds: [],
         forcedCamHiddenIds: [],
+        softMuteEvent: st.softMuteEvent || null,
       };
     }
 
     const night = this.isNightPhase();
     const strictSpeech = this.isStrictSpeechPhase();
-    const quietTransition =
-      st.phase === 'ROLE_REVEAL' ||
-      st.phase === 'ROLE_REVEAL_DONE' ||
-      st.phase === 'DAY_NOMINATE_PROMPT' ||
-      st.phase === 'MORNING_RESULT' ||
-      st.phase === 'NOMINATIONS_ANNOUNCE' ||
-      st.phase === 'VOTING_ANNOUNCE' ||
-      st.phase === 'VOTING_CANDIDATE' ||
-      st.phase === 'VOTING_RESULTS';
 
     for (const id of allIds) {
       const elim = st.eliminatedInfo[id];
       const isElimLocked = Boolean(elim && elim.fullyMuted);
 
+      // Выбывший игрок: микрофон и камера жёстко отключены до конца игры
       if (isElimLocked) {
         forcedMutedIds.push(id);
         forcedCamHiddenIds.push(id);
         continue;
       }
 
+      // Ночь: жёсткий мьют и скрытие камер у всех игроков
       if (night) {
         forcedMutedIds.push(id);
         forcedCamHiddenIds.push(id);
         continue;
       }
 
-      if (strictSpeech) {
-        // Пока ведущий ещё договаривает объявление — микрофон закрыт у всех;
-        // ровно после окончания фразы ведущего открывается микрофон текущего говорящего.
-        if (st.speakingLeadIn || id !== st.currentSpeakerId) {
-          forcedMutedIds.push(id);
-        }
-        continue;
-      }
-
-      if (quietTransition) {
-        forcedMutedIds.push(id);
-      }
+      // День: мягкий мьют — живых игроков НЕ добавляем в forcedMutedIds,
+      // чтобы они всегда могли вручную включить микрофон при необходимости.
     }
 
     return {
       nightMode: night,
-      strictSpeakerMode: strictSpeech || quietTransition,
+      strictSpeakerMode: false,
       currentSpeakerId: strictSpeech && !st.speakingLeadIn ? st.currentSpeakerId : null,
       forcedMutedIds,
       forcedCamHiddenIds,
+      softMuteEvent: st.softMuteEvent || null,
     };
   }
 
@@ -756,6 +765,7 @@ class MafiaGameEngine {
     this.state.hasTimer = false;
     this.state.phaseEndsAt = null;
     this.state.timerStartsAt = null;
+    this.emitSoftMute();
     this.broadcast(this.room);
 
     this.sayAsync('Всем привет, игроки! Раздаю роли', 'phase', (leadInMs) => {
@@ -910,9 +920,19 @@ class MafiaGameEngine {
     this.state.phaseEndsAt = null;
 
     this.sayAsync(phrase, 'turn', (leadInMs) => {
-      this.scheduleAfterLeadIn(leadInMs, dur, () => {
-        this.onDaySpeechFinished();
-      });
+      this.scheduleAfterLeadIn(
+        leadInMs,
+        dur,
+        () => {
+          this.onDaySpeechFinished();
+        },
+        {
+          onLeadInDone: () => {
+            this.emitSoftMute({ exceptId: speakerId });
+            this.broadcast(this.room);
+          },
+        }
+      );
       this.broadcast(this.room);
     });
   }
@@ -921,6 +941,9 @@ class MafiaGameEngine {
     this.invalidateOps();
     const speakerId = this.state.currentSpeakerId;
     if (!speakerId) return;
+
+    // Автоматический мягкий мьют игрока по окончании его речи (кнопка не блокируется)
+    this.emitSoftMute({ targetIds: [speakerId] });
 
     if (this.state.dayNumber === 1) {
       this.state.currentSpeakerId = null;
@@ -1013,6 +1036,10 @@ class MafiaGameEngine {
   }
 
   advanceAfterDaySpeaker() {
+    const prevSpeakerId = this.state.currentSpeakerId;
+    if (prevSpeakerId) {
+      this.emitSoftMute({ targetIds: [prevSpeakerId] });
+    }
     this.state.currentSpeakerId = null;
     this.state.speechIndex += 1;
     if (this.state.speechIndex >= this.state.speechQueue.length) {
@@ -1025,6 +1052,7 @@ class MafiaGameEngine {
   finishDayCircle() {
     this.invalidateOps();
     this.state.currentSpeakerId = null;
+    this.emitSoftMute();
     const validNominees = this.state.nominatedIds.filter((id) => this.state.aliveIds.has(id));
     this.state.nominatedIds = validNominees;
 
@@ -1075,15 +1103,29 @@ class MafiaGameEngine {
     const dur = this.ms(30_000);
 
     this.sayAsync(phrase, 'turn', (leadInMs) => {
-      this.scheduleAfterLeadIn(leadInMs, dur, () => {
-        this.onDefenseSpeechFinished();
-      });
+      this.scheduleAfterLeadIn(
+        leadInMs,
+        dur,
+        () => {
+          this.onDefenseSpeechFinished();
+        },
+        {
+          onLeadInDone: () => {
+            this.emitSoftMute({ exceptId: speakerId });
+            this.broadcast(this.room);
+          },
+        }
+      );
       this.broadcast(this.room);
     });
   }
 
   onDefenseSpeechFinished() {
     this.invalidateOps();
+    const prevSpeakerId = this.state.currentSpeakerId;
+    if (prevSpeakerId) {
+      this.emitSoftMute({ targetIds: [prevSpeakerId] });
+    }
     this.state.currentSpeakerId = null;
     this.state.defenseIndex += 1;
     if (this.state.defenseIndex >= this.state.defenseQueue.length) {
@@ -1105,6 +1147,7 @@ class MafiaGameEngine {
     this.state.votingIndex = 0;
     this.state.votesByVoter = {};
     this.state.passedVotersForCurrent = new Set();
+    this.emitSoftMute();
     this.beginVotingForCandidate();
   }
 
@@ -1373,9 +1416,19 @@ class MafiaGameEngine {
     const dur = this.ms(30_000);
 
     this.sayAsync(phrase, 'eliminated', (leadInMs) => {
-      this.scheduleAfterLeadIn(leadInMs, dur, () => {
-        this.finishLastWord();
-      });
+      this.scheduleAfterLeadIn(
+        leadInMs,
+        dur,
+        () => {
+          this.finishLastWord();
+        },
+        {
+          onLeadInDone: () => {
+            this.emitSoftMute({ exceptId: playerId });
+            this.broadcast(this.room);
+          },
+        }
+      );
       this.broadcast(this.room);
     });
   }
@@ -1431,6 +1484,7 @@ class MafiaGameEngine {
     }
     this.state.lastVoteBreakdown = null;
     this.state.currentSpeakerId = null;
+    this.emitSoftMute();
     this.state.night.mafiaVotes = {};
     this.state.night.mafiaTargetId = null;
     this.state.night.sheriffTargetId = null;
@@ -1695,11 +1749,38 @@ class MafiaGameEngine {
     const healedId = this.state.night.doctorTargetId;
     const killedId = shotId && shotId !== healedId && this.state.aliveIds.has(shotId) ? shotId : null;
 
+    // Ночное убийство БЕЗ прощальных 30 секунд:
+    // сразу переводим игрока в статус выбывшего, выключаем микрофон и камеру и накладываем заглушку «УБИТ».
+    if (killedId) {
+      this.state.aliveIds.delete(killedId);
+      this.state.eliminatedInfo[killedId] = {
+        reason: 'night',
+        day: this.state.dayNumber,
+        fullyMuted: true,
+      };
+      const deadPlayer = this.room.players.get(killedId);
+      if (deadPlayer) {
+        deadPlayer.micOn = false;
+        deadPlayer.camOn = false;
+        deadPlayer.screenOn = false;
+      }
+    }
+
     this.sayAsync('Город спит... И город просыпается', 'morning', (leadInMs) => {
       this.broadcast(this.room);
       this.scheduleNoVisibleTimer(leadInMs + this.ms(1_400), () => {
         if (killedId) {
-          this.beginLastWord(killedId, 'night', 'day_circle');
+          const seat = this.getPlayerSeat(killedId);
+          const killPhrase = `Этой ночью был убит игрок номер ${seat}`;
+          if (this.checkWinCondition(killPhrase, { enteringNight: false })) {
+            return;
+          }
+          this.sayAsync(killPhrase, 'eliminated', (killLeadMs) => {
+            this.broadcast(this.room);
+            this.scheduleNoVisibleTimer(killLeadMs + this.ms(1_400), () => {
+              this.startDayCircle();
+            });
+          });
         } else {
           this.sayAsync('Этой ночью никто не погиб', 'morning', (peaceLeadMs) => {
             this.broadcast(this.room);
