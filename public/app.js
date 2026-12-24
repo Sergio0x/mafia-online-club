@@ -153,6 +153,8 @@ const media = {
   forcedCamHidden: false,
   prevSpeakerId: null,
   prevNightMode: false,
+  lastHandledSoftMuteSeq: 0,
+  camOpSeq: 0,
   selectedMicId: initialPrefs.selectedMicId,
   selectedSpeakerId: initialPrefs.selectedSpeakerId,
   selectedCamId: initialPrefs.selectedCamId,
@@ -227,6 +229,9 @@ const els = {
   gameActionBar: document.getElementById('gameActionBar'),
 
   stageGrid: document.getElementById('stageGrid'),
+  focusModeBar: document.getElementById('focusModeBar'),
+  focusModeLabel: document.getElementById('focusModeLabel'),
+  exitFocusBtn: document.getElementById('exitFocusBtn'),
   phaseSplash: document.getElementById('phaseSplash'),
   voteResultsPanel: document.getElementById('voteResultsPanel'),
   voteResultsTitle: document.getElementById('voteResultsTitle'),
@@ -1215,7 +1220,7 @@ async function enableMic({ silentIfDenied = false, forceNewTrack = false } = {})
 async function toggleMic() {
   ensureAudioContext();
   if (media.forcedMuted) {
-    showToast('Ведущий временно заглушил микрофон (чужая речь, ночь или выбывание).');
+    showToast('Микрофон недоступен (ночная фаза или выбывание).');
     return;
   }
   if (media.micOn) {
@@ -1425,6 +1430,10 @@ async function enableCamera({ forceNewTrack = false } = {}) {
 
   stopCameraPreview();
 
+  if (media.forcedCamHidden) {
+    return false;
+  }
+
   if (media.videoTrack && media.videoTrack.readyState === 'live' && !forceNewTrack) {
     media.camOn = true;
     updateDockControls();
@@ -1433,8 +1442,13 @@ async function enableCamera({ forceNewTrack = false } = {}) {
     return true;
   }
 
+  const opSeq = ++media.camOpSeq;
   try {
     const rawTrack = await acquireCamTrack(media.selectedCamId);
+    if (opSeq !== media.camOpSeq || media.forcedCamHidden || media.eliminatedCamShutdownDone) {
+      try { rawTrack.stop(); } catch {}
+      return false;
+    }
 
     if (window.VirtualBgEngine) {
       window.VirtualBgEngine.stop();
@@ -1449,6 +1463,17 @@ async function enableCamera({ forceNewTrack = false } = {}) {
 
     media.rawVideoTrack = rawTrack;
     const outTrack = await buildActiveVideoTrack(rawTrack);
+    if (opSeq !== media.camOpSeq || media.forcedCamHidden || media.eliminatedCamShutdownDone) {
+      if (window.VirtualBgEngine) window.VirtualBgEngine.stop();
+      if (outTrack && outTrack !== rawTrack) {
+        try { outTrack.stop(); } catch {}
+      }
+      if (media.rawVideoTrack === rawTrack) {
+        media.rawVideoTrack = null;
+      }
+      try { rawTrack.stop(); } catch {}
+      return false;
+    }
     media.videoTrack = outTrack;
     media.localVideoStream = new MediaStream([outTrack]);
     media.camOn = true;
@@ -1486,6 +1511,7 @@ async function enableCamera({ forceNewTrack = false } = {}) {
 }
 
 async function disableCamera({ preserveWanted = false } = {}) {
+  media.camOpSeq += 1;
   if (!preserveWanted) {
     media.userWantedCam = false;
   }
@@ -1781,6 +1807,8 @@ function stopLocalMedia() {
   media.forcedCamHidden = false;
   media.prevSpeakerId = null;
   media.prevNightMode = false;
+  media.lastHandledSoftMuteSeq = 0;
+  media.camOpSeq += 1;
 }
 
 // ---------- WebRTC + Automatic Server Relay Fallback ----------
@@ -2842,6 +2870,9 @@ function enforceGameMediaPolicy(game) {
   if (!game?.active || game.phase === 'ROLE_REVEAL') {
     media.eliminatedCamShutdownDone = false;
   }
+  if (!game?.active) {
+    state.roleBlurred = false;
+  }
 
   const prevSpeaker = media.prevSpeakerId;
   const prevNight = media.prevNightMode;
@@ -2851,8 +2882,20 @@ function enforceGameMediaPolicy(game) {
   media.prevSpeakerId = currentSpeakerId;
   media.prevNightMode = isNight;
 
-  // 1. Локальный микрофон
-  if (isForcedMuted) {
+  // 1. Локальный микрофон (Ночь/выбывание = жёсткий мьют; День = мягкий авто-мьют без блокировки кнопки)
+  const sm = policy?.softMuteEvent || null;
+  const shouldSoftMuteNow = Boolean(
+    sm &&
+      Number(sm.seq) > media.lastHandledSoftMuteSeq &&
+      Array.isArray(sm.targetIds) &&
+      sm.targetIds.includes(myId) &&
+      currentSpeakerId !== myId
+  );
+  if (sm && Number(sm.seq) > media.lastHandledSoftMuteSeq) {
+    media.lastHandledSoftMuteSeq = Number(sm.seq);
+  }
+
+  if (isForcedMuted || shouldSoftMuteNow) {
     if (media.loopbackActive) {
       stopMicLoopback();
     }
@@ -3822,7 +3865,7 @@ function renderGameActionBar(game, amHost) {
     } else if (game.phase === 'DEFENSE_SPEECH') {
       title.textContent = '🛡️ Ваша оправдательная речь (30 сек)';
     } else {
-      title.textContent = '🎙️ Ваша минута — микрофон включён только у вас';
+      title.textContent = '🎙️ Ваша минута — микрофон включён';
     }
     sec.appendChild(title);
 
@@ -3954,9 +3997,32 @@ function updatePeerCardRtcBadge(playerId, rtcState, restartCount = 0, relayActiv
   }
 }
 
+function resumeVisibleVideos() {
+  const myCard = cardsById.get(state.playerId);
+  if (myCard && myCard.videoEl && myCard.videoEl.srcObject && myCard.videoEl.paused) {
+    myCard.videoEl.play().catch(() => {});
+  }
+  for (const p of state.room?.players || []) {
+    if (p.id === state.playerId || p.isBot) continue;
+    const card = cardsById.get(p.id);
+    if (card && card.videoEl && card.videoEl.srcObject && card.videoEl.paused) {
+      card.videoEl.play().catch(() => {});
+    }
+    syncRemoteCardVideo(p.id);
+  }
+}
+
+function exitFocusMode() {
+  if (!state.pinnedPlayerId) return;
+  state.pinnedPlayerId = null;
+  renderRoom();
+  resumeVisibleVideos();
+}
+
 function togglePinPlayer(playerId) {
   state.pinnedPlayerId = state.pinnedPlayerId === playerId ? null : playerId;
   renderRoom();
+  resumeVisibleVideos();
 }
 
 function createCardElements(player) {
@@ -4085,31 +4151,30 @@ function createCardElements(player) {
 
   const pinBtn = document.createElement('button');
   pinBtn.className = 'card-action-btn';
-  pinBtn.title = 'Увеличить карточку';
-  pinBtn.textContent = '📌';
+  pinBtn.title = 'Развернуть на весь экран';
+  pinBtn.textContent = '⛶';
   pinBtn.addEventListener('click', (ev) => {
     ev.stopPropagation();
     togglePinPlayer(player.id);
   });
   topActions.appendChild(pinBtn);
 
-  root.addEventListener('dblclick', () => {
-    const cardRef = cardsById.get(player.id);
-    if (cardRef && cardRef.currentAction) return;
-    togglePinPlayer(player.id);
-  });
-
   root.addEventListener('click', (ev) => {
     if (ev.target && ev.target.closest('button, input, label, select')) return;
     const cardRef = cardsById.get(player.id);
-    if (!cardRef || !cardRef.currentAction) return;
-    if (cardRef.currentAction.blocked) {
-      showToast('Нельзя лечить одного и того же игрока две ночи подряд.');
+    if (cardRef && cardRef.currentAction) {
+      if (cardRef.currentAction.blocked) {
+        showToast('Нельзя лечить одного и того же игрока две ночи подряд.');
+        return;
+      }
+      if (typeof cardRef.currentAction.run === 'function') {
+        cardRef.currentAction.run();
+      }
       return;
     }
-    if (typeof cardRef.currentAction.run === 'function') {
-      cardRef.currentAction.run();
-    }
+    // Полноэкранный Focus Mode по клику на карточку/видео/демонстрацию экрана;
+    // повторный клик плавно возвращает к общей сетке.
+    togglePinPlayer(player.id);
   });
 
   // Drag-and-Drop перестановка мест для хоста
@@ -4269,6 +4334,7 @@ function createCardElements(player) {
     readyPill,
     rtcPill,
     swapBtn,
+    pinBtn,
     makeHostBtn,
     kickBtn,
     nameText,
@@ -4324,11 +4390,25 @@ function renderRoom() {
     }
   }
 
+  if (
+    state.pinnedPlayerId &&
+    (!currentIds.has(state.pinnedPlayerId) || game?.nightPrompt || game?.votingPrompt?.canVote)
+  ) {
+    state.pinnedPlayerId = null;
+  }
+
   els.stageGrid.dataset.count = String(Math.min(20, Math.max(1, room.players.length)));
   els.stageGrid.classList.toggle('has-pinned', Boolean(state.pinnedPlayerId));
 
-  if (state.pinnedPlayerId && !currentIds.has(state.pinnedPlayerId)) {
-    state.pinnedPlayerId = null;
+  if (els.focusModeBar) {
+    const focusedPlayer = state.pinnedPlayerId
+      ? room.players.find((p) => p.id === state.pinnedPlayerId)
+      : null;
+    els.focusModeBar.classList.toggle('hidden', !focusedPlayer);
+    if (focusedPlayer && els.focusModeLabel) {
+      const modePrefix = focusedPlayer.screenOn ? '🖥️ Экран' : '📹 Видео';
+      els.focusModeLabel.textContent = `${modePrefix} · №${focusedPlayer.seat} ${focusedPlayer.name}`;
+    }
   }
 
   const orderedPlayers = [...room.players].sort((a, b) => {
@@ -4359,7 +4439,12 @@ function renderRoom() {
     card.root.classList.toggle('is-draggable', reorderAllowed);
     card.root.classList.toggle('is-swap-selected', state.swapSourceId === player.id);
     card.root.classList.toggle('is-offline', !player.connected && !isBot);
-    card.root.classList.toggle('is-pinned', state.pinnedPlayerId === player.id);
+    const isFocused = state.pinnedPlayerId === player.id;
+    card.root.classList.toggle('is-pinned', isFocused);
+    if (card.pinBtn) {
+      card.pinBtn.textContent = isFocused ? '✕' : '⛶';
+      card.pinBtn.title = isFocused ? 'Вернуться к сетке' : 'Развернуть на весь экран';
+    }
     card.root.classList.toggle('is-active-speaker', isCurrentSpeaker);
     card.root.classList.toggle('is-night-hidden', isNightHidden);
     card.root.classList.toggle('is-eliminated', isElimLocked);
@@ -4753,6 +4838,7 @@ async function enterRoom(data, { autoEnableMic = false } = {}) {
   state.roomVersion = Number(data.room?.version || 0);
   state.room = data.room;
   state.knownPlayerIds = new Set((data.room?.players || []).map((p) => p.id));
+  media.lastHandledSoftMuteSeq = Number(data.room?.game?.mediaPolicy?.softMuteEvent?.seq || 0);
   state.lastSpokenSpeechId = Number(data.room?.game?.lastBotSpeechId || 0);
   state.lastSheriffCheckCount = Array.isArray(data.room?.game?.sheriffChecks)
     ? data.room.game.sheriffChecks.length
@@ -4827,6 +4913,7 @@ function exitRoomLocal() {
   saveSession();
 
   els.botBanner.classList.add('hidden');
+  if (els.focusModeBar) els.focusModeBar.classList.add('hidden');
   els.gameActionBar.classList.add('hidden');
   els.voteResultsPanel.classList.add('hidden');
   els.phaseSplash.classList.add('hidden');
@@ -5260,6 +5347,12 @@ els.closeVoteResultsBtn.addEventListener('click', () => {
   els.voteResultsPanel.classList.add('hidden');
 });
 els.closeSheriffResultBtn.addEventListener('click', hideSheriffResultModal);
+if (els.exitFocusBtn) els.exitFocusBtn.addEventListener('click', exitFocusMode);
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && state.pinnedPlayerId) {
+    exitFocusMode();
+  }
+});
 
 els.botVoiceToggleBtn.addEventListener('click', () => {
   state.botVoiceEnabled = !state.botVoiceEnabled;

@@ -25,6 +25,8 @@
   let maskCtx = null;
   let maskImageData = null;
   let prevAlpha = null;
+  let bgCanvas = null;
+  let bgCtx = null;
   let blurCanvas = null;
   let blurCtx = null;
   let processedStream = null;
@@ -170,20 +172,35 @@
   }
 
   function drawBlurredBackground(ctx, video, w, h, strong) {
-    if (canvasFilterSupported === null) {
-      canvasFilterSupported = supportsCanvasFilter(ctx);
+    if (!bgCanvas) {
+      bgCanvas = document.createElement('canvas');
+      bgCtx = bgCanvas.getContext('2d', { alpha: false });
     }
+    if (bgCanvas.width !== w || bgCanvas.height !== h) {
+      bgCanvas.width = w;
+      bgCanvas.height = h;
+    }
+
+    if (canvasFilterSupported === null) {
+      canvasFilterSupported = supportsCanvasFilter(bgCtx);
+    }
+
     if (canvasFilterSupported) {
-      ctx.save();
-      ctx.filter = strong ? 'blur(18px)' : 'blur(9px)';
-      // Слегка увеличиваем масштаб, чтобы по краям кадра не было тёмного ореола от blur
-      const pad = strong ? 24 : 14;
-      ctx.drawImage(video, -pad, -pad, w + pad * 2, h + pad * 2);
-      ctx.restore();
+      // Рисуем блюр в отдельном bgCanvas, чтобы outCtx.filter НИКОГДА не затрагивал лицо человека!
+      bgCtx.filter = 'none';
+      bgCtx.drawImage(video, 0, 0, w, h);
+      bgCtx.save();
+      bgCtx.filter = strong ? 'blur(20px)' : 'blur(10px)';
+      bgCtx.drawImage(video, 0, 0, w, h);
+      bgCtx.filter = 'none';
+      bgCtx.restore();
+
+      ctx.filter = 'none';
+      ctx.drawImage(bgCanvas, 0, 0, w, h);
       return;
     }
 
-    // Универсальный фолбэк для старого Safari (без ctx.filter): даунскейл + плавный апскейл
+    // Универсальный фолбэк для Safari без ctx.filter: мягкий даунскейл + плавный апскейл 1:1
     if (!blurCanvas) {
       blurCanvas = document.createElement('canvas');
       blurCtx = blurCanvas.getContext('2d', { alpha: false });
@@ -198,6 +215,7 @@
     blurCtx.imageSmoothingEnabled = true;
     blurCtx.drawImage(video, 0, 0, bw, bh);
     ctx.save();
+    ctx.filter = 'none';
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(blurCanvas, 0, 0, w, h);
@@ -210,6 +228,8 @@
     const vw = rawVideoEl.videoWidth;
     const vh = rawVideoEl.videoHeight;
     if (rawVideoEl.readyState >= 2 && vw > 0 && vh > 0) {
+      outCtx.filter = 'none';
+      outCtx.globalCompositeOperation = 'source-over';
       // Сохраняем чёткое HD-качество (до 1280px) без падения FPS при сегментации
       const maxW = vw > 1280 ? 1280 : vw;
       const scale = Math.min(1, maxW / vw);
@@ -339,6 +359,17 @@
     if (rawVideoEl) {
       rawVideoEl.pause();
       rawVideoEl.srcObject = null;
+    }
+    if (outCtx && outCanvas) {
+      outCtx.filter = 'none';
+      outCtx.clearRect(0, 0, outCanvas.width, outCanvas.height);
+    }
+    if (bgCtx && bgCanvas) {
+      bgCtx.filter = 'none';
+      bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+    }
+    if (fgCtx && fgCanvas) {
+      fgCtx.clearRect(0, 0, fgCanvas.width, fgCanvas.height);
     }
     lastVideoTime = -1;
     prevAlpha = null;

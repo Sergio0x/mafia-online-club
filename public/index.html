@@ -136,6 +136,14 @@
         <div class="stage-viewport">
           <div id="stageGrid" class="stage-grid" data-count="1"></div>
 
+          <!-- Верхняя панель полноэкранного режима (Focus Mode) для возврата к сетке -->
+          <div id="focusModeBar" class="focus-mode-bar hidden">
+            <span id="focusModeLabel" class="focus-mode-label">Крупный план</span>
+            <button id="exitFocusBtn" class="btn btn-secondary btn-xs focus-exit-btn" type="button">
+              ✕ Вернуться к сетке
+            </button>
+          </div>
+
           <!-- Кинематографичная вспышка смены фазы (не блокирует клики) -->
           <div id="phaseSplash" class="phase-splash hidden" aria-hidden="true"></div>
 
