@@ -207,7 +207,10 @@
               <div class="mic-meter-wrap">
                 <div class="label-row">
                   <span class="mic-meter-label">Проверка микрофона</span>
-                  <button id="micLoopbackBtn" class="mini-btn" type="button">🎙️ Послушать себя</button>
+                  <div class="mic-meter-actions">
+                    <span id="micLevelStatus" class="value-pill">Выкл</span>
+                    <button id="micLoopbackBtn" class="mini-btn" type="button">🎙️ Послушать себя</button>
+                  </div>
                 </div>
                 <div class="mic-meter-track">
                   <div id="micMeterFill" class="mic-meter-fill"></div>
@@ -228,6 +231,7 @@
                   <input id="autoGainToggle" type="checkbox" checked />
                 </label>
               </div>
+              <p class="settings-hint">🎧 HD-голос: Opus 48 кГц · FEC от заиканий при 8+ игроках</p>
             </div>
 
             <div class="settings-pane hidden" data-pane="speaker">
@@ -242,17 +246,26 @@
 
               <div class="form-group compact">
                 <div class="label-row">
-                  <label for="masterVolumeRange">Громкость голосов</label>
+                  <label for="masterVolumeRange">Общая громкость комнаты (до 200%)</label>
                   <span id="masterVolumeValue" class="value-pill">100%</span>
                 </div>
-                <input id="masterVolumeRange" type="range" min="0" max="100" value="100" class="range-input" />
+                <input id="masterVolumeRange" type="range" min="0" max="200" step="5" value="100" class="range-input" />
               </div>
+
+              <label class="toggle-item">
+                <span>Защита от перегруза и мягкое усиление (Discord)</span>
+                <input id="voiceCompressorToggle" type="checkbox" checked />
+              </label>
 
               <div class="settings-actions-row">
                 <button id="testSpeakerBtn" class="btn btn-secondary btn-sm" type="button">
                   🔊 Проверить динамики
                 </button>
+                <button id="resetPeerVolumesBtn" class="btn btn-secondary btn-sm" type="button" title="Вернуть 100% громкости всем игрокам">
+                  ↺ Сбросить друзей
+                </button>
               </div>
+              <p class="settings-hint">💡 На карточке каждого игрока можно усилить его голос до 300% — настройки сохраняются.</p>
             </div>
 
             <div class="settings-pane hidden" data-pane="cam">

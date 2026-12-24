@@ -1811,24 +1811,188 @@ body.has-pseudo-fullscreen {
   background: rgba(218, 55, 60, 0.85);
 }
 
-.peer-volume-wrap {
-  display: none;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: rgba(0, 0, 0, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+.peer-card.has-vol-open {
+  overflow: visible !important;
+  z-index: 30;
 }
 
-.peer-card:hover .peer-volume-wrap {
+.peer-card.has-vol-open .peer-video,
+.peer-card.has-vol-open .peer-relay-img,
+.peer-card.has-vol-open .peer-overlay-img,
+.peer-card.has-vol-open .peer-avatar-stage {
+  border-radius: inherit;
+}
+
+.peer-vol-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.peer-vol-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.peer-vol-btn:hover,
+.peer-vol-control.is-vol-open .peer-vol-btn {
+  background: rgba(34, 197, 94, 0.24);
+  border-color: rgba(74, 222, 128, 0.55);
+  color: #fff;
+}
+
+.peer-vol-btn.is-boosted {
+  background: rgba(245, 158, 11, 0.26);
+  border-color: rgba(251, 191, 36, 0.65);
+  color: #fde68a;
+}
+
+.peer-vol-btn.is-max-boost {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(252, 165, 165, 0.65);
+  color: #fecaca;
+}
+
+.peer-vol-btn.is-muted-vol {
+  background: rgba(218, 55, 60, 0.78);
+  border-color: rgba(252, 165, 165, 0.5);
+  color: #fff;
+}
+
+.peer-vol-popover {
+  display: none;
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 7px);
+  z-index: 32;
+  width: 184px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: rgba(11, 14, 24, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(14px);
+  flex-direction: column;
+  gap: 7px;
+}
+
+@media (max-width: 960px) {
+  .peer-vol-popover {
+    width: 168px;
+    padding: 8px 9px;
+    gap: 6px;
+  }
+}
+
+.peer-vol-control.is-vol-open .peer-vol-popover {
   display: flex;
 }
 
+.peer-vol-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #cbd5e1;
+}
+
+.peer-vol-pct-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #86efac;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.74rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.peer-vol-pct-btn.is-boosted {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.peer-vol-pct-btn.is-max-boost {
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.5);
+  background: rgba(244, 63, 94, 0.18);
+}
+
 .peer-volume-slider {
-  width: 58px;
+  width: 100%;
   padding: 0;
+  margin: 0;
+  cursor: pointer;
   accent-color: var(--discord-green);
+}
+
+.peer-volume-slider.is-boosted {
+  accent-color: #f59e0b;
+}
+
+.peer-volume-slider.is-max-boost {
+  accent-color: #f43f5e;
+}
+
+.peer-vol-presets {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.peer-vol-preset {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  border-radius: 6px;
+  padding: 3px 2px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: center;
+}
+
+.peer-vol-preset:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.peer-vol-preset.is-active {
+  background: rgba(34, 197, 94, 0.28);
+  border-color: rgba(74, 222, 128, 0.6);
+  color: #fff;
+}
+
+.mic-meter-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.value-pill.is-boosted {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+.settings-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .peer-screen-audio-wrap {

@@ -1,6 +1,7 @@
 const SESSION_KEY = 'mafia_online_session_v1';
 const PREFS_KEY = 'mafia_online_media_prefs_v1';
 const CUSTOM_BG_KEY = 'mafia_online_custom_bg_v1';
+const PEER_VOLUMES_KEY = 'mafia_online_peer_volumes_v1';
 
 const BG_PRESET_URLS = {
   'mafia-club': '/img/bg-mafia-club.jpg',
@@ -73,6 +74,7 @@ function loadMediaPrefs() {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
+    voiceCompressor: true,
     masterVolume: 100,
     videoQuality: '720',
     videoFps: '24',
@@ -98,6 +100,63 @@ function loadCustomBgDataUrl() {
   } catch {
     return '';
   }
+}
+
+function normalizeVolName(name) {
+  return String(name || '').trim().toLowerCase();
+}
+
+function loadSavedPeerVolumes() {
+  try {
+    const raw = localStorage.getItem(PEER_VOLUMES_KEY);
+    if (!raw) return { byId: {}, byName: {} };
+    const parsed = JSON.parse(raw);
+    return {
+      byId: parsed && typeof parsed.byId === 'object' && parsed.byId ? parsed.byId : {},
+      byName: parsed && typeof parsed.byName === 'object' && parsed.byName ? parsed.byName : {},
+    };
+  } catch {
+    return { byId: {}, byName: {} };
+  }
+}
+
+const savedPeerVolumes = loadSavedPeerVolumes();
+
+function persistSavedPeerVolumes() {
+  try {
+    const trimObj = (obj) => {
+      const keys = Object.keys(obj);
+      if (keys.length <= 160) return obj;
+      const out = {};
+      for (const k of keys.slice(-160)) out[k] = obj[k];
+      return out;
+    };
+    savedPeerVolumes.byId = trimObj(savedPeerVolumes.byId);
+    savedPeerVolumes.byName = trimObj(savedPeerVolumes.byName);
+    localStorage.setItem(PEER_VOLUMES_KEY, JSON.stringify(savedPeerVolumes));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getSavedPeerVolume(playerId, playerName = '') {
+  if (playerId && typeof savedPeerVolumes.byId[playerId] === 'number') {
+    return Math.max(0, Math.min(3, savedPeerVolumes.byId[playerId]));
+  }
+  const nk = normalizeVolName(playerName);
+  if (nk && typeof savedPeerVolumes.byName[nk] === 'number') {
+    return Math.max(0, Math.min(3, savedPeerVolumes.byName[nk]));
+  }
+  return 1;
+}
+
+function savePeerVolumePref(playerId, playerName, volFloat) {
+  const clamped = Math.max(0, Math.min(3, Math.round(Number(volFloat) * 100) / 100));
+  if (playerId) savedPeerVolumes.byId[playerId] = clamped;
+  const nk = normalizeVolName(playerName);
+  if (nk) savedPeerVolumes.byName[nk] = clamped;
+  persistSavedPeerVolumes();
+  return clamped;
 }
 
 const initialPrefs = loadMediaPrefs();
@@ -165,7 +224,8 @@ const media = {
   echoCancellation: initialPrefs.echoCancellation,
   noiseSuppression: initialPrefs.noiseSuppression,
   autoGainControl: initialPrefs.autoGainControl,
-  masterVolume: Number(initialPrefs.masterVolume) || 100,
+  voiceCompressor: initialPrefs.voiceCompressor !== false,
+  masterVolume: Math.max(0, Math.min(200, Number(initialPrefs.masterVolume ?? 100))),
   videoQuality: String(initialPrefs.videoQuality || '720'),
   videoFps: String(initialPrefs.videoFps || '24'),
   screenQuality: String(initialPrefs.screenQuality || '1440'),
@@ -189,6 +249,12 @@ const media = {
   loopbackAudioEl: null,
   loopbackTrackOwned: false,
   audioCtx: null,
+  masterGainNode: null,
+  masterCompressorNode: null,
+  masterOutputDest: null,
+  masterOutputEl: null,
+  masterRoutingMode: 'none',
+  audioCtxSinkId: '',
   localAnalyser: null,
   vadTimer: null,
 };
@@ -291,6 +357,7 @@ const els = {
 
   micDeviceSelect: document.getElementById('micDeviceSelect'),
   refreshDevicesBtn: document.getElementById('refreshDevicesBtn'),
+  micLevelStatus: document.getElementById('micLevelStatus'),
   micMeterFill: document.getElementById('micMeterFill'),
   micLoopbackBtn: document.getElementById('micLoopbackBtn'),
   echoCancelToggle: document.getElementById('echoCancelToggle'),
@@ -302,7 +369,9 @@ const els = {
   speakerSupportHint: document.getElementById('speakerSupportHint'),
   masterVolumeRange: document.getElementById('masterVolumeRange'),
   masterVolumeValue: document.getElementById('masterVolumeValue'),
+  voiceCompressorToggle: document.getElementById('voiceCompressorToggle'),
   testSpeakerBtn: document.getElementById('testSpeakerBtn'),
+  resetPeerVolumesBtn: document.getElementById('resetPeerVolumesBtn'),
 
   camDeviceSelect: document.getElementById('camDeviceSelect'),
   refreshCamsBtn: document.getElementById('refreshCamsBtn'),
@@ -367,6 +436,7 @@ function saveMediaPrefs() {
         echoCancellation: media.echoCancellation,
         noiseSuppression: media.noiseSuppression,
         autoGainControl: media.autoGainControl,
+        voiceCompressor: media.voiceCompressor,
         masterVolume: media.masterVolume,
         videoQuality: media.videoQuality,
         videoFps: media.videoFps,
@@ -444,8 +514,10 @@ function applyPrefsToSettingsUI() {
   els.echoCancelToggle.checked = media.echoCancellation;
   els.noiseSuppressToggle.checked = media.noiseSuppression;
   els.autoGainToggle.checked = media.autoGainControl;
+  if (els.voiceCompressorToggle) els.voiceCompressorToggle.checked = media.voiceCompressor;
   els.masterVolumeRange.value = String(media.masterVolume);
   els.masterVolumeValue.textContent = `${media.masterVolume}%`;
+  els.masterVolumeValue.classList.toggle('is-boosted', media.masterVolume > 100);
   els.videoQualitySelect.value = media.videoQuality;
   els.videoFpsSelect.value = media.videoFps;
   if (els.screenQualitySelect) els.screenQualitySelect.value = media.screenQuality;
@@ -595,38 +667,340 @@ function isRemoteScreenAudioAllowed(peerId) {
   return isRemoteVideoAllowed(peerId);
 }
 
-function applyPeerScreenAudioVolume(peer) {
-  if (!peer) return;
-  const masterFactor = media.masterVolume / 100;
-  const allowed = isRemoteScreenAudioAllowed(peer.id);
-  const gain = Math.max(0, Math.min(1, (peer.screenVolume ?? 0.8) * masterFactor));
-  if (peer.screenAudioEl) {
-    peer.screenAudioEl.volume = gain;
-    peer.screenAudioEl.muted = !allowed;
-  }
-  if (peer.relayScreenGain) {
-    peer.relayScreenGain.gain.value = allowed ? gain : 0;
+function syncMasterBusParams() {
+  if (!media.audioCtx || !media.masterGainNode) return;
+  const masterFactor = media.deafened ? 0 : Math.max(0, Math.min(2, media.masterVolume / 100));
+  try {
+    media.masterGainNode.gain.setTargetAtTime(masterFactor, media.audioCtx.currentTime, 0.015);
+  } catch {
+    media.masterGainNode.gain.value = masterFactor;
   }
 }
 
+async function syncMasterOutputRouting() {
+  const ctx = media.audioCtx;
+  if (!ctx || !media.masterGainNode || !media.masterCompressorNode) return;
+
+  try { media.masterGainNode.disconnect(); } catch {}
+  try { media.masterCompressorNode.disconnect(); } catch {}
+
+  const outputNode = media.voiceCompressor ? media.masterCompressorNode : media.masterGainNode;
+  if (media.voiceCompressor) {
+    media.masterGainNode.connect(media.masterCompressorNode);
+  }
+
+  const sinkId = media.selectedSpeakerId || '';
+  const canCtxSink = typeof ctx.setSinkId === 'function';
+  const needsStreamSink = Boolean(
+    sinkId && !canCtxSink && supportsSinkId() && typeof ctx.createMediaStreamDestination === 'function'
+  );
+
+  if (needsStreamSink) {
+    if (!media.masterOutputDest) {
+      media.masterOutputDest = ctx.createMediaStreamDestination();
+    }
+    if (!media.masterOutputEl) {
+      const outEl = document.createElement('audio');
+      outEl.autoplay = true;
+      outEl.playsInline = true;
+      outEl.muted = false;
+      outEl.volume = 1;
+      outEl.srcObject = media.masterOutputDest.stream;
+      document.body.appendChild(outEl);
+      media.masterOutputEl = outEl;
+    }
+    outputNode.connect(media.masterOutputDest);
+    media.masterRoutingMode = 'stream';
+    await applySpeakerSinkToElement(media.masterOutputEl);
+    media.masterOutputEl.play().catch(() => {});
+  } else {
+    outputNode.connect(ctx.destination);
+    media.masterRoutingMode = 'direct';
+    if (media.masterOutputEl) {
+      media.masterOutputEl.pause();
+    }
+    if (canCtxSink) {
+      const targetSink = sinkId || '';
+      if (media.audioCtxSinkId !== targetSink) {
+        try {
+          await ctx.setSinkId(targetSink);
+          media.audioCtxSinkId = targetSink;
+        } catch {
+          if (targetSink) {
+            media.selectedSpeakerId = '';
+            media.audioCtxSinkId = '';
+            saveMediaPrefs();
+            try { await ctx.setSinkId(''); } catch {}
+          }
+        }
+      }
+    }
+  }
+}
+
+function ensureAudioContext() {
+  if (!media.audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      try {
+        media.audioCtx = new Ctx({ sampleRate: 48000, latencyHint: 'interactive' });
+      } catch {
+        media.audioCtx = new Ctx();
+      }
+    }
+  }
+  const ctx = media.audioCtx;
+  if (ctx && !media.masterGainNode) {
+    media.masterGainNode = ctx.createGain();
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -3;
+    comp.knee.value = 8;
+    comp.ratio.value = 8;
+    comp.attack.value = 0.002;
+    comp.release.value = 0.12;
+    media.masterCompressorNode = comp;
+    syncMasterBusParams();
+    syncMasterOutputRouting();
+  }
+  if (ctx && ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  return ctx;
+}
+
+function getMasterAudioInputNode() {
+  const ctx = ensureAudioContext();
+  if (!ctx) return null;
+  return media.masterGainNode || ctx.destination;
+}
+
+function applyPeerVoiceVolume(peer) {
+  if (!peer) return;
+  const allowed = isRemoteAudioAllowed(peer.id);
+  const clampedVol = Math.max(0, Math.min(3, Number(peer.volume ?? 1)));
+  const targetGain = allowed ? clampedVol : 0;
+
+  if (peer.webAudioActive && peer.voiceGain && media.audioCtx) {
+    // Web Audio API управляет усилением (0–300%) — <audio> всегда muted, чтобы звук НЕ двоился!
+    if (peer.audioEl && !peer.audioEl.muted) {
+      peer.audioEl.muted = true;
+    }
+    try {
+      peer.voiceGain.gain.setTargetAtTime(targetGain, media.audioCtx.currentTime, 0.015);
+    } catch {
+      peer.voiceGain.gain.value = targetGain;
+    }
+  } else if (peer.audioEl) {
+    const masterFactor = media.deafened ? 0 : Math.max(0, Math.min(2, media.masterVolume / 100));
+    peer.audioEl.muted = !allowed;
+    peer.audioEl.volume = Math.max(0, Math.min(1, clampedVol * masterFactor));
+  }
+
+  if (peer.relayGain && media.audioCtx) {
+    try {
+      peer.relayGain.gain.setTargetAtTime(targetGain, media.audioCtx.currentTime, 0.015);
+    } catch {
+      peer.relayGain.gain.value = targetGain;
+    }
+  }
+}
+
+function applyPeerScreenAudioVolume(peer) {
+  if (!peer) return;
+  const allowed = isRemoteScreenAudioAllowed(peer.id);
+  const clampedVol = Math.max(0, Math.min(2, Number(peer.screenVolume ?? 0.8)));
+  const targetGain = allowed ? clampedVol : 0;
+
+  if (peer.screenWebAudioActive && peer.screenAudioGain && media.audioCtx) {
+    if (peer.screenAudioEl && !peer.screenAudioEl.muted) {
+      peer.screenAudioEl.muted = true;
+    }
+    try {
+      peer.screenAudioGain.gain.setTargetAtTime(targetGain, media.audioCtx.currentTime, 0.015);
+    } catch {
+      peer.screenAudioGain.gain.value = targetGain;
+    }
+  } else if (peer.screenAudioEl) {
+    const masterFactor = media.deafened ? 0 : Math.max(0, Math.min(2, media.masterVolume / 100));
+    peer.screenAudioEl.volume = Math.max(0, Math.min(1, clampedVol * masterFactor));
+    peer.screenAudioEl.muted = !allowed;
+  }
+
+  if (peer.relayScreenGain && media.audioCtx) {
+    try {
+      peer.relayScreenGain.gain.setTargetAtTime(targetGain, media.audioCtx.currentTime, 0.015);
+    } catch {
+      peer.relayScreenGain.gain.value = targetGain;
+    }
+  }
+}
+
+function disconnectPeerVoicePipeline(peer) {
+  if (!peer) return;
+  if (peer.voiceSource) {
+    try { peer.voiceSource.disconnect(); } catch {}
+    peer.voiceSource = null;
+  }
+  if (peer.voiceGain) {
+    try { peer.voiceGain.disconnect(); } catch {}
+    peer.voiceGain = null;
+  }
+  if (peer.voiceCompressor) {
+    try { peer.voiceCompressor.disconnect(); } catch {}
+    peer.voiceCompressor = null;
+  }
+  if (peer.analyser) {
+    if (!peer.analyser.ownedByPipeline && peer.analyser.source) {
+      try { peer.analyser.source.disconnect(); } catch {}
+    }
+    peer.analyser = null;
+  }
+  peer.webAudioActive = false;
+}
+
+function disconnectPeerScreenAudioPipeline(peer) {
+  if (!peer) return;
+  if (peer.screenAudioSource) {
+    try { peer.screenAudioSource.disconnect(); } catch {}
+    peer.screenAudioSource = null;
+  }
+  if (peer.screenAudioGain) {
+    try { peer.screenAudioGain.disconnect(); } catch {}
+    peer.screenAudioGain = null;
+  }
+  peer.screenWebAudioActive = false;
+}
+
+function rewirePeerVoiceCompressor(peer) {
+  if (!peer || !peer.webAudioActive || !peer.voiceGain || !peer.voiceCompressor) return;
+  const masterIn = getMasterAudioInputNode();
+  if (!masterIn) return;
+  try { peer.voiceGain.disconnect(); } catch {}
+  try { peer.voiceCompressor.disconnect(); } catch {}
+  if (media.voiceCompressor) {
+    peer.voiceGain.connect(peer.voiceCompressor);
+    peer.voiceCompressor.connect(masterIn);
+  } else {
+    peer.voiceGain.connect(masterIn);
+  }
+}
+
+function attachPeerVoicePipeline(peer, track) {
+  if (!peer || !track) return;
+  disconnectPeerVoicePipeline(peer);
+
+  const stream = new MediaStream([track]);
+  peer.audioTrack = track;
+  peer.audioEl.srcObject = stream;
+  // В Chromium удалённый WebRTC-поток должен быть привязан к muted <audio>, чтобы Web Audio получал декодированные кадры
+  peer.audioEl.muted = true;
+  peer.audioEl.play().catch(() => {});
+
+  const ctx = ensureAudioContext();
+  const masterIn = getMasterAudioInputNode();
+  if (ctx && masterIn) {
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -10;
+      comp.knee.value = 12;
+      comp.ratio.value = 4;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.12;
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.55;
+
+      source.connect(analyser);
+      source.connect(gain);
+      if (media.voiceCompressor) {
+        gain.connect(comp);
+        comp.connect(masterIn);
+      } else {
+        gain.connect(masterIn);
+      }
+
+      peer.voiceSource = source;
+      peer.voiceGain = gain;
+      peer.voiceCompressor = comp;
+      peer.analyser = { source, analyser, bins: new Uint8Array(analyser.frequencyBinCount), ownedByPipeline: true };
+      peer.webAudioActive = true;
+      applyPeerVoiceVolume(peer);
+
+      if (ctx.state === 'suspended') {
+        els.audioUnlockBanner.classList.remove('hidden');
+      }
+      return;
+    } catch {
+      disconnectPeerVoicePipeline(peer);
+    }
+  }
+
+  // Fallback если Web Audio недоступен
+  peer.webAudioActive = false;
+  applyPeerVoiceVolume(peer);
+  applySpeakerSinkToElement(peer.audioEl);
+  peer.audioEl.play().catch(() => {
+    els.audioUnlockBanner.classList.remove('hidden');
+  });
+  peer.analyser = setupAnalyserForTrack(track);
+}
+
+function attachPeerScreenAudioPipeline(peer, track) {
+  if (!peer || !track) return;
+  disconnectPeerScreenAudioPipeline(peer);
+
+  const stream = new MediaStream([track]);
+  peer.screenAudioTrack = track;
+  peer.screenAudioEl.srcObject = stream;
+  peer.screenAudioEl.muted = true;
+  peer.screenAudioEl.play().catch(() => {});
+
+  const ctx = ensureAudioContext();
+  const masterIn = getMasterAudioInputNode();
+  if (ctx && masterIn) {
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      source.connect(gain);
+      gain.connect(masterIn);
+      peer.screenAudioSource = source;
+      peer.screenAudioGain = gain;
+      peer.screenWebAudioActive = true;
+      applyPeerScreenAudioVolume(peer);
+      if (ctx.state === 'suspended') {
+        els.audioUnlockBanner.classList.remove('hidden');
+      }
+      return;
+    } catch {
+      disconnectPeerScreenAudioPipeline(peer);
+    }
+  }
+
+  peer.screenWebAudioActive = false;
+  applyPeerScreenAudioVolume(peer);
+  applySpeakerSinkToElement(peer.screenAudioEl);
+  peer.screenAudioEl.play().catch(() => {
+    els.audioUnlockBanner.classList.remove('hidden');
+  });
+}
+
 async function applySpeakerSettingsToAll() {
-  const masterFactor = media.masterVolume / 100;
-  const tasks = [];
+  const masterFactor = Math.max(0, Math.min(2, media.masterVolume / 100));
+  syncMasterBusParams();
+  const tasks = [syncMasterOutputRouting()];
+
   for (const peer of peers.values()) {
-    const allowed = isRemoteAudioAllowed(peer.id);
-    if (peer.audioEl) {
-      peer.audioEl.volume = Math.max(0, Math.min(1, peer.volume * masterFactor));
-      peer.audioEl.muted = !allowed;
+    rewirePeerVoiceCompressor(peer);
+    applyPeerVoiceVolume(peer);
+    if (!peer.webAudioActive && peer.audioEl) {
       tasks.push(applySpeakerSinkToElement(peer.audioEl));
     }
-    if (peer.relayGain) {
-      peer.relayGain.gain.value = allowed ? Math.max(0, Math.min(1, peer.volume * masterFactor)) : 0;
-    }
-    if (peer.screenAudioEl) {
-      applyPeerScreenAudioVolume(peer);
+    applyPeerScreenAudioVolume(peer);
+    if (!peer.screenWebAudioActive && peer.screenAudioEl) {
       tasks.push(applySpeakerSinkToElement(peer.screenAudioEl));
-    } else if (peer.relayScreenGain) {
-      applyPeerScreenAudioVolume(peer);
     }
   }
   if (media.loopbackAudioEl) {
@@ -641,25 +1015,22 @@ async function applySpeakerSettingsToAll() {
   await Promise.all(tasks);
 }
 
-function ensureAudioContext() {
-  if (!media.audioCtx) {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (Ctx) {
-      media.audioCtx = new Ctx();
-    }
-  }
-  if (media.audioCtx && media.audioCtx.state === 'suspended') {
-    media.audioCtx.resume().catch(() => {});
-  }
-  return media.audioCtx;
-}
-
 function unlockAllRemoteAudio() {
-  ensureAudioContext();
+  const ctx = ensureAudioContext();
   let anyBlocked = false;
+  if (ctx && ctx.state === 'suspended') {
+    ctx.resume().catch(() => {
+      anyBlocked = true;
+    });
+  }
+  if (media.masterOutputEl && media.masterRoutingMode === 'stream' && media.masterOutputEl.paused) {
+    media.masterOutputEl.play().catch(() => {
+      anyBlocked = true;
+    });
+  }
   for (const peer of peers.values()) {
     if (peer.audioEl && peer.audioEl.srcObject) {
-      peer.audioEl.muted = !isRemoteAudioAllowed(peer.id);
+      applyPeerVoiceVolume(peer);
       peer.audioEl.play().catch(() => {
         anyBlocked = true;
       });
@@ -715,6 +1086,21 @@ function startVadLoop() {
     if (!els.devicePopover.classList.contains('hidden')) {
       const meterPct = Math.min(100, Math.round(localLevel * 320));
       els.micMeterFill.style.width = `${meterPct}%`;
+      if (els.micLevelStatus) {
+        if (!media.micOn && !media.loopbackActive) {
+          els.micLevelStatus.textContent = 'Выкл';
+          els.micLevelStatus.classList.remove('is-boosted');
+        } else if (meterPct < 6) {
+          els.micLevelStatus.textContent = 'Тихо';
+          els.micLevelStatus.classList.remove('is-boosted');
+        } else if (meterPct > 82) {
+          els.micLevelStatus.textContent = 'Громко';
+          els.micLevelStatus.classList.add('is-boosted');
+        } else {
+          els.micLevelStatus.textContent = 'Отлично ✓';
+          els.micLevelStatus.classList.remove('is-boosted');
+        }
+      }
     }
 
     const myCard = cardsById.get(state.playerId);
@@ -1164,7 +1550,7 @@ async function applyTrackToPeer(peer, kind, track) {
       if (kind === 'video' && track) {
         await applyVideoSenderParams(peer, { force: true });
       } else if (kind === 'audio' && track) {
-        await applyAudioBitrateLimit(tx, 48_000);
+        await applyAudioBitrateLimit(tx, 64_000);
       }
     } catch {
       // ignore if peer closed mid-transition
@@ -1183,7 +1569,7 @@ async function applyScreenAudioToPeer(peer, track) {
   try {
     await tx.sender.replaceTrack(track || null);
     if (track) {
-      await applyAudioBitrateLimit(tx, 96_000);
+      await applyAudioBitrateLimit(tx, 128_000);
     }
   } catch {
     // ignore
@@ -1224,12 +1610,81 @@ function buildAudioConstraints(deviceId = '') {
     echoCancellation: media.echoCancellation,
     noiseSuppression: media.noiseSuppression,
     autoGainControl: media.autoGainControl,
-    channelCount: 1,
+    sampleRate: { ideal: 48000 },
+    sampleSize: { ideal: 16 },
+    channelCount: { ideal: 1 },
   };
   if (deviceId) {
     audioConstraints.deviceId = { ideal: deviceId };
   }
   return audioConstraints;
+}
+
+// Тюнинг Opus в SDP для чистого «дискордного» голоса 48 кГц с FEC (защита от заиканий при 8+ игроках)
+function enhanceOpusSdp(sdp) {
+  if (!sdp || typeof sdp !== 'string') return sdp;
+  const sections = sdp.split(/(?=^m=)/m);
+  let audioIdx = 0;
+
+  for (let s = 0; s < sections.length; s++) {
+    if (!sections[s].startsWith('m=audio ')) continue;
+    const isScreenAudio = audioIdx >= 1;
+    audioIdx += 1;
+
+    const rtpmapMatch = sections[s].match(/^a=rtpmap:(\d+)\s+opus\/48000/im);
+    if (!rtpmapMatch) continue;
+    const pt = rtpmapMatch[1];
+
+    const desiredParams = isScreenAudio
+      ? {
+          minptime: '10',
+          useinbandfec: '1',
+          usedtx: '0',
+          maxplaybackrate: '48000',
+          'sprop-maxcapturerate': '48000',
+          stereo: '1',
+          'sprop-stereo': '1',
+          maxaveragebitrate: '128000',
+        }
+      : {
+          minptime: '10',
+          useinbandfec: '1',
+          usedtx: '0',
+          maxplaybackrate: '48000',
+          'sprop-maxcapturerate': '48000',
+          maxaveragebitrate: '64000',
+        };
+
+    const fmtpRe = new RegExp(`^a=fmtp:${pt}\\s+([^\\r\\n]+)`, 'm');
+    if (fmtpRe.test(sections[s])) {
+      sections[s] = sections[s].replace(fmtpRe, (_full, existing) => {
+        const map = new Map();
+        for (const pair of existing.split(';')) {
+          const trimmed = pair.trim();
+          if (!trimmed) continue;
+          const eq = trimmed.indexOf('=');
+          if (eq === -1) map.set(trimmed, null);
+          else map.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+        }
+        for (const [k, v] of Object.entries(desiredParams)) {
+          map.set(k, v);
+        }
+        const merged = Array.from(map.entries())
+          .map(([k, v]) => (v === null ? k : `${k}=${v}`))
+          .join(';');
+        return `a=fmtp:${pt} ${merged}`;
+      });
+    } else {
+      const merged = Object.entries(desiredParams)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(';');
+      sections[s] = sections[s].replace(
+        new RegExp(`(^a=rtpmap:${pt}[^\\r\\n]+)`, 'm'),
+        `$1\r\na=fmtp:${pt} ${merged}`
+      );
+    }
+  }
+  return sections.join('');
 }
 
 function buildVideoConstraints(deviceId = '') {
@@ -2427,13 +2882,10 @@ function handleRelayBinaryFrame(arrayBuffer) {
     }
     if (!peer.relayGain) {
       peer.relayGain = ctx.createGain();
-      const masterFactor = media.masterVolume / 100;
-      peer.relayGain.gain.value = isRemoteAudioAllowed(fromId)
-        ? Math.max(0, Math.min(1, peer.volume * masterFactor))
-        : 0;
-      peer.relayGain.connect(ctx.destination);
+      peer.relayGain.connect(getMasterAudioInputNode() || ctx.destination);
       peer.relayNextTime = 0;
     }
+    applyPeerVoiceVolume(peer);
 
     const buf = ctx.createBuffer(1, payload.length, 16000);
     const ch = buf.getChannelData(0);
@@ -2488,7 +2940,7 @@ function handleRelayBinaryFrame(arrayBuffer) {
     }
     if (!peer.relayScreenGain) {
       peer.relayScreenGain = ctx.createGain();
-      peer.relayScreenGain.connect(ctx.destination);
+      peer.relayScreenGain.connect(getMasterAudioInputNode() || ctx.destination);
       peer.relayScreenNextTime = 0;
     }
     applyPeerScreenAudioVolume(peer);
@@ -2550,8 +3002,13 @@ async function negotiatePeer(remoteId, { iceRestart = false } = {}) {
     }
     const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
     if (pc.signalingState !== 'stable') return;
-    await pc.setLocalDescription(offer);
-    await sendSignal(remoteId, 'offer', pc.localDescription || offer);
+    const tunedOffer = offer?.sdp ? { type: offer.type, sdp: enhanceOpusSdp(offer.sdp) } : offer;
+    try {
+      await pc.setLocalDescription(tunedOffer);
+    } catch {
+      await pc.setLocalDescription(offer);
+    }
+    await sendSignal(remoteId, 'offer', pc.localDescription || tunedOffer);
   } catch {
     // Perfect Negotiation handles concurrent offers cleanly
   } finally {
@@ -2570,18 +3027,19 @@ function createPeerConnection(remoteId) {
   const audioEl = document.createElement('audio');
   audioEl.autoplay = true;
   audioEl.playsInline = true;
-  audioEl.muted = !isRemoteAudioAllowed(remoteId);
-  audioEl.volume = Math.max(0, Math.min(1, media.masterVolume / 100));
+  audioEl.muted = true;
+  audioEl.volume = 1;
   document.body.appendChild(audioEl);
-  applySpeakerSinkToElement(audioEl);
 
   const screenAudioEl = document.createElement('audio');
   screenAudioEl.autoplay = true;
   screenAudioEl.playsInline = true;
   screenAudioEl.muted = true;
-  screenAudioEl.volume = Math.max(0, Math.min(1, 0.8 * (media.masterVolume / 100)));
+  screenAudioEl.volume = 1;
   document.body.appendChild(screenAudioEl);
-  applySpeakerSinkToElement(screenAudioEl);
+
+  const remotePlayerObj = state.room?.players.find((p) => p.id === remoteId);
+  const initialPeerVol = getSavedPeerVolume(remoteId, remotePlayerObj?.name || '');
 
   const peer = {
     id: remoteId,
@@ -2598,8 +3056,15 @@ function createPeerConnection(remoteId) {
     screenAudioTrack: null,
     videoTrack: null,
     remoteVideoStream: null,
+    voiceSource: null,
+    voiceGain: null,
+    voiceCompressor: null,
+    webAudioActive: false,
+    screenAudioSource: null,
+    screenAudioGain: null,
+    screenWebAudioActive: false,
     analyser: null,
-    volume: 1,
+    volume: initialPeerVol,
     screenVolume: 0.8,
     screenMuted: false,
     rtcState: 'connecting',
@@ -2637,7 +3102,7 @@ function createPeerConnection(remoteId) {
     const track = ev.track;
     try {
       if (ev.receiver && 'playoutDelayHint' in ev.receiver) {
-        ev.receiver.playoutDelayHint = 0.06;
+        ev.receiver.playoutDelayHint = 0.04;
       }
     } catch {
       // ignore unsupported receiver hint
@@ -2647,26 +3112,9 @@ function createPeerConnection(remoteId) {
       const audioTxs = getPeerAudioTransceivers(pc);
       const isScreenAudio = Boolean(ev.transceiver && audioTxs.length >= 2 && ev.transceiver === audioTxs[1]);
       if (isScreenAudio) {
-        peer.screenAudioTrack = track;
-        peer.screenAudioEl.srcObject = new MediaStream([track]);
-        applyPeerScreenAudioVolume(peer);
-        applySpeakerSinkToElement(peer.screenAudioEl);
-        peer.screenAudioEl.play().catch(() => {
-          els.audioUnlockBanner.classList.remove('hidden');
-        });
+        attachPeerScreenAudioPipeline(peer, track);
       } else {
-        peer.audioTrack = track;
-        peer.audioEl.srcObject = new MediaStream([track]);
-        peer.audioEl.muted = !isRemoteAudioAllowed(remoteId);
-        peer.audioEl.volume = Math.max(0, Math.min(1, peer.volume * (media.masterVolume / 100)));
-        applySpeakerSinkToElement(peer.audioEl);
-        peer.audioEl.play().catch(() => {
-          els.audioUnlockBanner.classList.remove('hidden');
-        });
-        if (peer.analyser?.source) {
-          try { peer.analyser.source.disconnect(); } catch {}
-        }
-        peer.analyser = setupAnalyserForTrack(track);
+        attachPeerVoicePipeline(peer, track);
       }
     } else if (track.kind === 'video') {
       peer.videoTrack = track;
@@ -2736,9 +3184,8 @@ function closePeer(remoteId) {
   peers.delete(remoteId);
   if (peer.politeFallbackTimer) clearTimeout(peer.politeFallbackTimer);
   if (peer.iceRestartTimer) clearTimeout(peer.iceRestartTimer);
-  if (peer.analyser?.source) {
-    try { peer.analyser.source.disconnect(); } catch {}
-  }
+  disconnectPeerVoicePipeline(peer);
+  disconnectPeerScreenAudioPipeline(peer);
   if (peer.relayGain) {
     try { peer.relayGain.disconnect(); } catch {}
     peer.relayGain = null;
@@ -2814,7 +3261,12 @@ async function processPeerSignal(peer, fromId, kind, data) {
 
     peer.isSettingRemoteAnswerPending = kind === 'answer';
     try {
-      await pc.setRemoteDescription(data);
+      const remoteDesc = data?.sdp ? { type: data.type, sdp: enhanceOpusSdp(data.sdp) } : data;
+      try {
+        await pc.setRemoteDescription(remoteDesc);
+      } catch {
+        await pc.setRemoteDescription(data);
+      }
     } finally {
       peer.isSettingRemoteAnswerPending = false;
     }
@@ -2834,8 +3286,14 @@ async function processPeerSignal(peer, fromId, kind, data) {
       );
       if (videoTx) preferHardwareVideoCodecs(videoTx);
       await syncLocalTracksToPeer(peer);
-      await pc.setLocalDescription();
-      await sendSignal(fromId, 'answer', pc.localDescription);
+      const answer = await pc.createAnswer();
+      const tunedAnswer = answer?.sdp ? { type: answer.type, sdp: enhanceOpusSdp(answer.sdp) } : answer;
+      try {
+        await pc.setLocalDescription(tunedAnswer);
+      } catch {
+        await pc.setLocalDescription(answer);
+      }
+      await sendSignal(fromId, 'answer', pc.localDescription || tunedAnswer);
       await applyVideoSenderParams(peer);
     } else {
       await applyVideoSenderParams(peer);
@@ -4623,7 +5081,7 @@ function createCardElements(player) {
   topActions.appendChild(pinBtn);
 
   root.addEventListener('click', (ev) => {
-    if (ev.target && ev.target.closest('button, input, label, select')) return;
+    if (ev.target && ev.target.closest('button, input, label, select, .peer-vol-control')) return;
     const cardRef = cardsById.get(player.id);
     if (cardRef && cardRef.currentAction) {
       if (cardRef.currentAction.blocked) {
@@ -4733,6 +5191,12 @@ function createCardElements(player) {
   let screenAudioWrap = null;
   let screenMuteBtn = null;
   let screenVolSlider = null;
+  let volControl = null;
+  let volBtn = null;
+  let volPopover = null;
+  let volSlider = null;
+  let volPctBtn = null;
+  let volPresetBtns = null;
   if (!isMe && !isBot) {
     screenAudioWrap = document.createElement('div');
     screenAudioWrap.className = 'peer-screen-audio-wrap hidden';
@@ -4779,32 +5243,81 @@ function createCardElements(player) {
     screenAudioWrap.append(screenMuteBtn, screenVolSlider);
     mediaIcons.appendChild(screenAudioWrap);
 
-    const volWrap = document.createElement('label');
-    volWrap.className = 'peer-volume-wrap';
-    volWrap.title = 'Громкость голоса игрока';
-    const volIcon = document.createElement('span');
-    volIcon.textContent = '🎙️';
-    const volSlider = document.createElement('input');
+    // Индивидуальная громкость игрока (0%–300% через Web Audio API, сохраняется в localStorage)
+    const initialVol = getSavedPeerVolume(player.id, player.name);
+
+    volControl = document.createElement('div');
+    volControl.className = 'peer-vol-control';
+    volControl.addEventListener('click', (ev) => ev.stopPropagation());
+
+    volBtn = document.createElement('button');
+    volBtn.type = 'button';
+    volBtn.className = 'peer-vol-btn';
+    volBtn.title = 'Громкость игрока (0%–300%)';
+    volBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const willOpen = !volControl.classList.contains('is-vol-open');
+      closeAllCardVolPopovers(willOpen ? player.id : null);
+      volControl.classList.toggle('is-vol-open', willOpen);
+      root.classList.toggle('has-vol-open', willOpen);
+    });
+
+    volPopover = document.createElement('div');
+    volPopover.className = 'peer-vol-popover';
+    volPopover.addEventListener('click', (ev) => ev.stopPropagation());
+    volPopover.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+
+    const volHead = document.createElement('div');
+    volHead.className = 'peer-vol-popover-head';
+    const volTitle = document.createElement('span');
+    volTitle.textContent = 'Громкость';
+    volPctBtn = document.createElement('button');
+    volPctBtn.type = 'button';
+    volPctBtn.className = 'peer-vol-pct-btn';
+    volPctBtn.title = 'Нажмите, чтобы сбросить на 100%';
+    volPctBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setPeerVolume(player.id, 1);
+    });
+    volHead.append(volTitle, volPctBtn);
+
+    volSlider = document.createElement('input');
     volSlider.type = 'range';
     volSlider.min = '0';
-    volSlider.max = '100';
-    volSlider.value = '100';
+    volSlider.max = '300';
+    volSlider.step = '5';
+    volSlider.value = String(Math.round(initialVol * 100));
     volSlider.className = 'peer-volume-slider';
+    volSlider.addEventListener('click', (ev) => ev.stopPropagation());
     volSlider.addEventListener('input', () => {
-      const peer = peers.get(player.id);
-      const val = Number(volSlider.value) / 100;
-      if (peer) {
-        peer.volume = val;
-        if (peer.audioEl) {
-          peer.audioEl.volume = Math.max(0, Math.min(1, val * (media.masterVolume / 100)));
-        }
-        if (peer.relayGain && isRemoteAudioAllowed(player.id)) {
-          peer.relayGain.gain.value = Math.max(0, Math.min(1, val * (media.masterVolume / 100)));
-        }
-      }
+      setPeerVolume(player.id, Number(volSlider.value) / 100);
     });
-    volWrap.append(volIcon, volSlider);
-    mediaIcons.appendChild(volWrap);
+
+    const volPresets = document.createElement('div');
+    volPresets.className = 'peer-vol-presets';
+    volPresetBtns = [];
+    for (const preset of [
+      { pct: 0, label: '🔇' },
+      { pct: 100, label: '100%' },
+      { pct: 200, label: '200%' },
+      { pct: 300, label: '300%' },
+    ]) {
+      const pBtn = document.createElement('button');
+      pBtn.type = 'button';
+      pBtn.className = 'peer-vol-preset';
+      pBtn.dataset.pct = String(preset.pct);
+      pBtn.textContent = preset.label;
+      pBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        setPeerVolume(player.id, preset.pct / 100);
+      });
+      volPresets.appendChild(pBtn);
+      volPresetBtns.push(pBtn);
+    }
+
+    volPopover.append(volHead, volSlider, volPresets);
+    volControl.append(volBtn, volPopover);
+    mediaIcons.appendChild(volControl);
   }
 
   const micBadge = document.createElement('span');
@@ -4854,7 +5367,86 @@ function createCardElements(player) {
     screenAudioWrap,
     screenMuteBtn,
     screenVolSlider,
+    volControl,
+    volBtn,
+    volPopover,
+    volSlider,
+    volPctBtn,
+    volPresetBtns,
   };
+}
+
+function closeAllCardVolPopovers(exceptPlayerId = null) {
+  for (const [id, c] of cardsById.entries()) {
+    if (id === exceptPlayerId) continue;
+    if (c.volControl) c.volControl.classList.remove('is-vol-open');
+    c.root.classList.remove('has-vol-open');
+  }
+}
+
+function syncCardVolumeUI(card, volFloat) {
+  if (!card || !card.volBtn || !card.volSlider) return;
+  const pct = Math.max(0, Math.min(300, Math.round(Number(volFloat ?? 1) * 100)));
+  const isMuted = pct === 0;
+  const isMaxBoost = pct > 200;
+  const isBoosted = pct > 100 && !isMaxBoost;
+
+  if (isMuted) {
+    card.volBtn.textContent = '🔇';
+  } else if (pct === 100) {
+    card.volBtn.textContent = '🔊';
+  } else {
+    card.volBtn.textContent = `${pct < 100 ? '🔉' : '🔊'} ${pct}%`;
+  }
+  card.volBtn.classList.toggle('is-muted-vol', isMuted);
+  card.volBtn.classList.toggle('is-boosted', isBoosted);
+  card.volBtn.classList.toggle('is-max-boost', isMaxBoost);
+
+  if (card.volPctBtn) {
+    card.volPctBtn.textContent = `${pct}%`;
+    card.volPctBtn.classList.toggle('is-boosted', isBoosted);
+    card.volPctBtn.classList.toggle('is-max-boost', isMaxBoost);
+  }
+  if (document.activeElement !== card.volSlider) {
+    card.volSlider.value = String(pct);
+  }
+  card.volSlider.classList.toggle('is-boosted', isBoosted);
+  card.volSlider.classList.toggle('is-max-boost', isMaxBoost);
+
+  if (Array.isArray(card.volPresetBtns)) {
+    for (const btn of card.volPresetBtns) {
+      btn.classList.toggle('is-active', Number(btn.dataset.pct) === pct);
+    }
+  }
+}
+
+// Обновляет громкость одного игрока напрямую в Web Audio GainNode (0–300%) без перерисовки сетки!
+function setPeerVolume(playerId, nextVolFloat) {
+  const playerObj = state.room?.players.find((p) => p.id === playerId);
+  const clamped = savePeerVolumePref(playerId, playerObj?.name || '', nextVolFloat);
+  const peer = peers.get(playerId);
+  if (peer) {
+    peer.volume = clamped;
+    applyPeerVoiceVolume(peer);
+  }
+  const card = cardsById.get(playerId);
+  if (card) {
+    syncCardVolumeUI(card, clamped);
+  }
+}
+
+function resetAllPeerVolumes() {
+  savedPeerVolumes.byId = {};
+  savedPeerVolumes.byName = {};
+  persistSavedPeerVolumes();
+  for (const peer of peers.values()) {
+    peer.volume = 1;
+    applyPeerVoiceVolume(peer);
+  }
+  for (const card of cardsById.values()) {
+    if (card.volBtn) syncCardVolumeUI(card, 1);
+  }
+  showToast('Громкость всех игроков сброшена на 100%');
 }
 
 function renderRoom() {
@@ -4943,6 +5535,11 @@ function renderRoom() {
     if (!card) {
       card = createCardElements(player);
       cardsById.set(player.id, card);
+      if (card.volBtn) {
+        const peerForCard = peers.get(player.id);
+        const curVol = peerForCard ? peerForCard.volume : getSavedPeerVolume(player.id, player.name);
+        syncCardVolumeUI(card, curVol);
+      }
       card.root.classList.add('is-entering');
       setTimeout(() => card.root.classList.remove('is-entering'), 280);
     }
@@ -5774,11 +6371,40 @@ els.speakerDeviceSelect.addEventListener('change', async () => {
 });
 
 els.masterVolumeRange.addEventListener('input', () => {
-  media.masterVolume = Number(els.masterVolumeRange.value);
+  media.masterVolume = Math.max(0, Math.min(200, Number(els.masterVolumeRange.value)));
   els.masterVolumeValue.textContent = `${media.masterVolume}%`;
+  els.masterVolumeValue.classList.toggle('is-boosted', media.masterVolume > 100);
   saveMediaPrefs();
-  applySpeakerSettingsToAll();
+  // Мгновенно меняем усиление в Web Audio без перерисовки сетки
+  syncMasterBusParams();
+  for (const peer of peers.values()) {
+    if (!peer.webAudioActive) applyPeerVoiceVolume(peer);
+    if (!peer.screenWebAudioActive) applyPeerScreenAudioVolume(peer);
+  }
+  if (media.loopbackAudioEl) {
+    media.loopbackAudioEl.volume = Math.max(0, Math.min(1, media.masterVolume / 100));
+  }
+  if (botAudioEl) {
+    botAudioEl.volume = Math.max(0.1, Math.min(1, media.masterVolume / 100));
+  }
 });
+
+if (els.voiceCompressorToggle) {
+  els.voiceCompressorToggle.addEventListener('change', () => {
+    media.voiceCompressor = els.voiceCompressorToggle.checked;
+    saveMediaPrefs();
+    applySpeakerSettingsToAll();
+    showToast(
+      media.voiceCompressor
+        ? 'Защита от перегруза и мягкое усиление включены'
+        : 'Компрессор отключён (прямой звук)'
+    );
+  });
+}
+
+if (els.resetPeerVolumesBtn) {
+  els.resetPeerVolumesBtn.addEventListener('click', resetAllPeerVolumes);
+}
 
 els.testSpeakerBtn.addEventListener('click', playSpeakerTestChime);
 
@@ -5879,15 +6505,26 @@ if (els.customBgInput) {
 }
 
 els.audioUnlockBtn.addEventListener('click', unlockAllRemoteAudio);
-document.addEventListener('pointerdown', () => {
+
+function handleUserAudioGesture(ev) {
+  if (ev && ev.target && !ev.target.closest('.peer-vol-control')) {
+    closeAllCardVolPopovers();
+  }
   if (!state.room) return;
   if (media.audioCtx && media.audioCtx.state === 'suspended') {
     media.audioCtx.resume().catch(() => {});
   }
+  if (media.masterOutputEl && media.masterRoutingMode === 'stream' && media.masterOutputEl.paused) {
+    media.masterOutputEl.play().catch(() => {});
+  }
   if (!els.audioUnlockBanner.classList.contains('hidden')) {
     unlockAllRemoteAudio();
   }
-});
+}
+
+document.addEventListener('pointerdown', handleUserAudioGesture);
+document.addEventListener('touchstart', handleUserAudioGesture, { passive: true });
+document.addEventListener('keydown', () => handleUserAudioGesture(null));
 
 els.toggleLockBtn.addEventListener('click', () => runHostAction('toggle-lock'));
 els.hostMaxPlayersSelect.addEventListener('change', () => {

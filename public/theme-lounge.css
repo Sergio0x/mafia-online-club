@@ -161,11 +161,18 @@ body {
 .peer-name-pill,
 .seat-corner-tag,
 .card-pill,
-.media-badge {
+.media-badge,
+.peer-vol-btn {
   backdrop-filter: blur(10px);
   background: rgba(8, 11, 20, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
+}
+
+.peer-vol-popover {
+  background: linear-gradient(160deg, rgba(16, 21, 36, 0.96), rgba(9, 12, 22, 0.98));
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.82);
 }
 
 .media-badge.is-muted {
