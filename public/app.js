@@ -1323,8 +1323,7 @@ function updateDockControls() {
       }
       myCard.root.classList.remove('has-video');
     }
-    myCard.micBadge.textContent = effectiveMicOn ? '🎙️' : '🔇';
-    myCard.micBadge.classList.toggle('is-muted', !effectiveMicOn);
+    setCardMicBadgeState(myCard, effectiveMicOn);
     myCard.camBadge.textContent = effectiveScreenOn ? '🖥️' : effectiveCamOn ? '📹' : '📷✕';
     myCard.camBadge.classList.toggle('is-muted', !effectiveCamOn && !effectiveScreenOn);
   }
@@ -4814,6 +4813,9 @@ function renderGameUI(room) {
 function updatePeerCardRtcBadge(playerId, rtcState, restartCount = 0, relayActive = false) {
   const card = cardsById.get(playerId);
   if (!card || !card.rtcPill) return;
+  const isWarn = rtcState === 'failed' || restartCount >= 2;
+  card.rtcPill.classList.toggle('is-rtc-warn', isWarn);
+  card.rtcPill.classList.toggle('is-rtc-ok', rtcState === 'connected' || (relayActive && !isWarn));
   if (rtcState === 'connected') {
     card.rtcPill.textContent = 'P2P ✓';
     card.rtcPill.style.color = '#86efac';
@@ -4827,6 +4829,24 @@ function updatePeerCardRtcBadge(playerId, rtcState, restartCount = 0, relayActiv
     card.rtcPill.textContent = 'Связь…';
     card.rtcPill.style.color = '#cbd5e1';
   }
+}
+
+const SVG_MIC_ON =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/></svg>';
+const SVG_MIC_OFF =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" y1="19" x2="12" y2="22"/></svg>';
+
+function setCardMicBadgeState(card, micActive) {
+  if (!card || !card.micBadge) return;
+  const muted = !micActive;
+  if (card.micBadge._mutedState !== muted) {
+    card.micBadge._mutedState = muted;
+    card.micBadge.innerHTML = muted ? SVG_MIC_OFF : SVG_MIC_ON;
+    card.micBadge.title = muted ? 'Микрофон выключен' : 'Микрофон включён';
+    card.micBadge.setAttribute('aria-label', muted ? 'Микрофон выключен' : 'Микрофон включён');
+  }
+  card.micBadge.classList.toggle('is-muted', muted);
+  card.root.classList.toggle('is-mic-muted', muted);
 }
 
 function resumeVisibleVideos() {
@@ -5321,10 +5341,10 @@ function createCardElements(player) {
   }
 
   const micBadge = document.createElement('span');
-  micBadge.className = 'media-badge';
+  micBadge.className = 'media-badge media-badge-mic';
 
   const camBadge = document.createElement('span');
-  camBadge.className = 'media-badge';
+  camBadge.className = 'media-badge media-badge-cam';
 
   if (!isBot) {
     mediaIcons.append(micBadge, camBadge);
@@ -5491,8 +5511,12 @@ function renderRoom() {
   for (const [id, card] of cardsById.entries()) {
     if (!currentIds.has(id)) {
       if (card.lastRelayUrl) URL.revokeObjectURL(card.lastRelayUrl);
-      card.root.remove();
       cardsById.delete(id);
+      const leavingEl = card.root;
+      leavingEl.classList.add('is-leaving');
+      setTimeout(() => {
+        try { leavingEl.remove(); } catch {}
+      }, 180);
     }
   }
 
@@ -5530,6 +5554,9 @@ function renderRoom() {
   });
 
   // Важно: НЕ переподключаем DOM-узлы без смены порядка, чтобы видеопотоки не моргали!
+  const liveGridChildren = () =>
+    Array.from(els.stageGrid.children).filter((el) => !el.classList.contains('is-leaving'));
+
   orderedPlayers.forEach((player, idx) => {
     let card = cardsById.get(player.id);
     if (!card) {
@@ -5543,7 +5570,8 @@ function renderRoom() {
       card.root.classList.add('is-entering');
       setTimeout(() => card.root.classList.remove('is-entering'), 280);
     }
-    const existingAtIdx = els.stageGrid.children[idx];
+    const currentLive = liveGridChildren();
+    const existingAtIdx = currentLive[idx];
     if (existingAtIdx !== card.root) {
       els.stageGrid.insertBefore(card.root, existingAtIdx || null);
     }
@@ -5650,8 +5678,7 @@ function renderRoom() {
         syncRemoteCardVideo(player.id);
         const effMic = Boolean(player.micOn && !isForcedMuted);
         const effCam = Boolean((player.camOn || player.screenOn) && !isForcedCamHidden);
-        card.micBadge.textContent = effMic ? '🎙️' : '🔇';
-        card.micBadge.classList.toggle('is-muted', !effMic);
+        setCardMicBadgeState(card, effMic);
         card.camBadge.textContent = effScreen ? '🖥️' : effCam ? '📹' : '📷✕';
         card.camBadge.classList.toggle('is-muted', !effCam);
         if (peer) updatePeerCardRtcBadge(player.id, peer.rtcState, peer.iceRestartCount, peer.relayActive);
@@ -5740,8 +5767,7 @@ function applyMediaPatch(msg) {
   const isMe = player.id === state.playerId;
   const effMic = Boolean((isMe ? media.micOn : player.micOn) && !isForcedMuted);
 
-  card.micBadge.textContent = effMic ? '🎙️' : '🔇';
-  card.micBadge.classList.toggle('is-muted', !effMic);
+  setCardMicBadgeState(card, effMic);
   if (!effMic) {
     card.root.classList.remove('is-speaking');
   }
