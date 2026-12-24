@@ -1445,6 +1445,7 @@ class MafiaGameEngine {
         deadPlayer.micOn = false;
         deadPlayer.camOn = false;
         deadPlayer.screenOn = false;
+        deadPlayer.screenAudioOn = false;
       }
     }
     this.state.currentSpeakerId = null;
@@ -1763,6 +1764,7 @@ class MafiaGameEngine {
         deadPlayer.micOn = false;
         deadPlayer.camOn = false;
         deadPlayer.screenOn = false;
+        deadPlayer.screenAudioOn = false;
       }
     }
 

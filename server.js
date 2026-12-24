@@ -271,6 +271,7 @@ function getRoomPublicState(room, viewerId = null) {
       micOn: Boolean(p.micOn),
       camOn: Boolean(p.camOn),
       screenOn: Boolean(p.screenOn),
+      screenAudioOn: Boolean(p.screenAudioOn),
       connected: isPlayerConnected(p),
       joinedAt: p.joinedAt,
     }));
@@ -936,15 +937,52 @@ const server = http.createServer(async (req, res) => {
         const player = findPlayerAuthorized(room, body.playerId, body.token);
         if (!player) return sendJson(res, 401, { error: 'Сессия недействительна.' });
         player.lastSeen = Date.now();
+        const prevCam = Boolean(player.camOn);
+        const prevScreen = Boolean(player.screenOn);
+        const prevScreenAudio = Boolean(player.screenAudioOn);
+        const prevMic = Boolean(player.micOn);
+
         if (typeof body.micOn === 'boolean') player.micOn = body.micOn;
         if (typeof body.camOn === 'boolean') player.camOn = body.camOn;
         if (typeof body.screenOn === 'boolean') player.screenOn = body.screenOn;
-        broadcastRoom(room);
+        if (typeof body.screenAudioOn === 'boolean') player.screenAudioOn = body.screenAudioOn;
+
+        const videoOrScreenChanged =
+          prevCam !== Boolean(player.camOn) ||
+          prevScreen !== Boolean(player.screenOn) ||
+          prevScreenAudio !== Boolean(player.screenAudioOn);
+        const micChanged = prevMic !== Boolean(player.micOn);
+
+        if (videoOrScreenChanged) {
+          broadcastRoom(room);
+        } else if (micChanged) {
+          // Лёгкий патч только иконки микрофона — без полной перерисовки сетки у всех игроков!
+          room.version += 1;
+          const patch = {
+            type: 'media-patch',
+            version: room.version,
+            playerId: player.id,
+            micOn: Boolean(player.micOn),
+            camOn: Boolean(player.camOn),
+            screenOn: Boolean(player.screenOn),
+            screenAudioOn: Boolean(player.screenAudioOn),
+          };
+          for (const target of room.players.values()) {
+            if (target.isBot) continue;
+            for (const ws of target.wsClients) {
+              sendWsText(ws, patch);
+            }
+            for (const clientRes of target.clients) {
+              sendSse(clientRes, 'media-patch', patch);
+            }
+          }
+        }
         return sendJson(res, 200, {
           ok: true,
-          micOn: player.micOn,
-          camOn: player.camOn,
+          micOn: Boolean(player.micOn),
+          camOn: Boolean(player.camOn),
           screenOn: Boolean(player.screenOn),
+          screenAudioOn: Boolean(player.screenAudioOn),
         });
       } catch {
         return sendJson(res, 400, { error: 'Ошибка обновления медиа-статуса.' });
@@ -1315,17 +1353,17 @@ server.on('upgrade', (req, socket) => {
         return;
       }
 
-      // Binary relay media frame: [1 byte kind (1=audio, 2=video)][payload]
+      // Binary relay media frame: [1 byte kind (1=voice audio, 2=video, 3=screen audio)][payload]
       if (opcode === 0x2 && payload.length > 1) {
         if (player.relayListeners.size === 0) return;
         const kind = payload[0];
-        if (kind !== 1 && kind !== 2) return;
+        if (kind !== 1 && kind !== 2 && kind !== 3) return;
 
-        // Строгая серверная проверка медиа-политики игры (ночь / чужая очередь / выбывший)
+        // Строгая серверная проверка медиа-политики игры (ночь / выбывший)
         const policy = room.engine ? room.engine.getMediaPolicy() : null;
         if (policy) {
           if (kind === 1 && policy.forcedMutedIds.includes(player.id)) return;
-          if (kind === 2 && policy.forcedCamHiddenIds.includes(player.id)) return;
+          if ((kind === 2 || kind === 3) && policy.forcedCamHiddenIds.includes(player.id)) return;
         }
 
         const idBuf = Buffer.from(player.id, 'utf8');
