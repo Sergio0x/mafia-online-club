@@ -4397,11 +4397,13 @@ function isTrueFullscreenActive() {
 function syncFullscreenButtonUI() {
   if (!els.nativeFullscreenBtn) return;
   const active = isTrueFullscreenActive();
+  const pseudoActive = state.pseudoFullscreen && !isNativeFullscreen();
   els.nativeFullscreenBtn.textContent = active ? '✕ Свернуть' : '⛶ Весь экран';
   els.nativeFullscreenBtn.title = active ? 'Выйти из полноэкранного режима' : 'Развернуть на весь экран (ПК и телефон)';
   if (els.stageViewport) {
-    els.stageViewport.classList.toggle('is-pseudo-fullscreen', state.pseudoFullscreen && !isNativeFullscreen());
+    els.stageViewport.classList.toggle('is-pseudo-fullscreen', pseudoActive);
   }
+  document.body.classList.toggle('has-pseudo-fullscreen', pseudoActive);
 }
 
 async function exitTrueFullscreen() {
@@ -4424,17 +4426,23 @@ async function toggleTrueFullscreen() {
   const el = els.stageViewport;
   if (!el) return;
   const req = el.requestFullscreen || el.webkitRequestFullscreen;
-  if (typeof req === 'function') {
+  const nativeAllowed =
+    typeof req === 'function' &&
+    document.fullscreenEnabled !== false &&
+    document.webkitFullscreenEnabled !== false;
+  if (nativeAllowed) {
     try {
-      await req.call(el);
-      syncFullscreenButtonUI();
-      resumeVisibleVideos();
-      return;
+      await Promise.race([
+        Promise.resolve(req.call(el)),
+        new Promise((resolve) => setTimeout(resolve, 250)),
+      ]);
     } catch {
-      // Фолбэк для iOS / Safari, где Fullscreen API ограничен на контейнерах
+      // Фолбэк для iOS / Safari / WebView, где Fullscreen API ограничен на контейнерах
     }
   }
-  state.pseudoFullscreen = true;
+  if (!isNativeFullscreen()) {
+    state.pseudoFullscreen = true;
+  }
   syncFullscreenButtonUI();
   resumeVisibleVideos();
 }
@@ -5965,8 +5973,15 @@ if (els.themeToggleBtn) {
   });
 }
 
-document.addEventListener('fullscreenchange', syncFullscreenButtonUI);
-document.addEventListener('webkitfullscreenchange', syncFullscreenButtonUI);
+function handleNativeFullscreenChange() {
+  if (isNativeFullscreen()) {
+    state.pseudoFullscreen = false;
+  }
+  syncFullscreenButtonUI();
+}
+
+document.addEventListener('fullscreenchange', handleNativeFullscreenChange);
+document.addEventListener('webkitfullscreenchange', handleNativeFullscreenChange);
 
 document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape' && (state.pinnedPlayerId || state.pseudoFullscreen)) {

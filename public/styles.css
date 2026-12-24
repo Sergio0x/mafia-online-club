@@ -1145,6 +1145,10 @@ input:focus, select:focus {
   display: none;
 }
 
+body.has-pseudo-fullscreen {
+  overflow: hidden !important;
+}
+
 .stage-viewport:fullscreen,
 .stage-viewport:-webkit-full-screen,
 .stage-viewport.is-pseudo-fullscreen {
