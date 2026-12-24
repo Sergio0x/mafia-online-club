@@ -35,6 +35,7 @@
   let currentImageEl = null;
   let currentImageUrl = '';
   let targetFps = 24;
+  let maxOutputWidth = 1280;
   let lastVideoTime = -1;
   let lastTimestampMs = 0;
 
@@ -230,8 +231,8 @@
     if (rawVideoEl.readyState >= 2 && vw > 0 && vh > 0) {
       outCtx.filter = 'none';
       outCtx.globalCompositeOperation = 'source-over';
-      // Сохраняем чёткое HD-качество (до 1280px) без падения FPS при сегментации
-      const maxW = vw > 1280 ? 1280 : vw;
+      // Сохраняем чёткое HD-качество (до maxOutputWidth, 640px при 6+ камерах для плавности)
+      const maxW = vw > maxOutputWidth ? maxOutputWidth : vw;
       const scale = Math.min(1, maxW / vw);
       const cw = Math.max(160, Math.round((vw * scale) / 2) * 2);
       const ch = Math.max(120, Math.round((vh * scale) / 2) * 2);
@@ -419,7 +420,7 @@
       await new Promise((r) => setTimeout(r, 35));
     }
 
-    const w = Math.max(320, Math.min(1280, rawVideoEl.videoWidth || 640));
+    const w = Math.max(320, Math.min(maxOutputWidth, rawVideoEl.videoWidth || 640));
     const h = Math.max(180, Math.round((w * (rawVideoEl.videoHeight || 360)) / (rawVideoEl.videoWidth || 640)));
 
     if (!outCanvas) {
@@ -452,6 +453,9 @@
     start,
     setEffect,
     stop,
+    setMaxWidth: (px) => {
+      maxOutputWidth = Math.max(320, Math.min(1280, Number(px) || 1280));
+    },
     isActive: () => active,
   };
 })();

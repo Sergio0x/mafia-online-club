@@ -1088,7 +1088,13 @@ input:focus, select:focus {
 }
 
 .stage-grid[data-count="7"],
-.stage-grid[data-count="8"],
+.stage-grid[data-count="8"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  overflow: hidden;
+}
+
 .stage-grid[data-count="9"] {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   grid-template-rows: repeat(3, minmax(0, 1fr));
@@ -1139,22 +1145,85 @@ input:focus, select:focus {
   display: none;
 }
 
+.stage-viewport:fullscreen,
+.stage-viewport:-webkit-full-screen,
+.stage-viewport.is-pseudo-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  z-index: 9999 !important;
+  background: #03050a !important;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.stage-viewport:fullscreen .stage-grid.has-pinned,
+.stage-viewport:-webkit-full-screen .stage-grid.has-pinned,
+.stage-viewport.is-pseudo-fullscreen .stage-grid.has-pinned {
+  padding: 0;
+}
+
+.stage-viewport:fullscreen .peer-card.is-pinned,
+.stage-viewport:-webkit-full-screen .peer-card.is-pinned,
+.stage-viewport.is-pseudo-fullscreen .peer-card.is-pinned {
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+
 .focus-mode-bar {
   position: absolute;
-  top: 12px;
+  top: max(12px, env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
-  z-index: 16;
+  z-index: 25;
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
   padding: 6px 10px 6px 14px;
   border-radius: 999px;
-  background: rgba(10, 13, 22, 0.86);
+  background: rgba(10, 13, 22, 0.88);
   border: 1px solid rgba(56, 189, 248, 0.45);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
-  backdrop-filter: blur(10px);
-  animation: cardEnter 0.18s ease-out;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(12px);
+  max-width: calc(100% - 20px);
+}
+
+.focus-screen-audio {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.focus-audio-btn {
+  border: none;
+  background: transparent;
+  color: #e0f2fe;
+  font-size: 0.9rem;
+  cursor: pointer;
+  padding: 2px 3px;
+  line-height: 1;
+}
+
+.focus-vol-slider {
+  width: 72px;
+  padding: 0;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+.focus-fs-btn,
+.focus-exit-btn {
+  border-radius: 999px !important;
+  padding: 6px 13px !important;
+  font-weight: 700;
+  min-height: 32px;
 }
 
 .focus-mode-label {
@@ -1162,12 +1231,6 @@ input:focus, select:focus {
   font-weight: 700;
   color: #e0f2fe;
   white-space: nowrap;
-}
-
-.focus-exit-btn {
-  border-radius: 999px !important;
-  padding: 4px 11px !important;
-  font-weight: 700;
 }
 
 .peer-card {
@@ -1186,6 +1249,9 @@ input:focus, select:focus {
   justify-content: center;
   cursor: zoom-in;
   -webkit-tap-highlight-color: transparent;
+}
+
+.peer-card.is-entering {
   animation: cardEnter 0.24s ease-out;
 }
 
@@ -1759,6 +1825,37 @@ input:focus, select:focus {
   width: 58px;
   padding: 0;
   accent-color: var(--discord-green);
+}
+
+.peer-screen-audio-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(8, 22, 36, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+.peer-screen-audio-wrap.hidden {
+  display: none;
+}
+
+.peer-screen-mute-btn {
+  border: none;
+  background: transparent;
+  color: #bae6fd;
+  font-size: 0.78rem;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+}
+
+.peer-screen-vol-slider {
+  width: 54px;
+  padding: 0;
+  accent-color: #38bdf8;
+  cursor: pointer;
 }
 
 /* ---------- Game Contextual Action Bar ---------- */

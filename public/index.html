@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>МАФИЯ — Онлайн-стол с камерами и ведущим</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link id="modernThemeLink" rel="stylesheet" href="/theme-lounge.css" />
 </head>
 <body>
   <div class="bg-glow bg-glow-1"></div>
@@ -91,6 +92,9 @@
         <button id="myRolePillBtn" class="btn btn-role btn-sm hidden" type="button" title="Нажмите, чтобы скрыть или показать вашу роль">
           🎭 Роль
         </button>
+        <button id="themeToggleBtn" class="btn btn-secondary btn-sm" type="button" title="Переключить дизайн (Модерн ↔ Классика)">
+          ✨ Стиль
+        </button>
         <button id="botVoiceToggleBtn" class="btn btn-secondary btn-sm" type="button" title="Озвучка бота-ведущего">
           🔊 Ведущий
         </button>
@@ -133,14 +137,21 @@
     <div class="workspace-grid">
       <!-- Левая/центральная часть: нуарная сетка камер + панель действий + док Discord -->
       <div class="stage-column">
-        <div class="stage-viewport">
+        <div id="stageViewport" class="stage-viewport">
           <div id="stageGrid" class="stage-grid" data-count="1"></div>
 
-          <!-- Верхняя панель полноэкранного режима (Focus Mode) для возврата к сетке -->
+          <!-- Верхняя панель полноэкранного режима (Focus Mode + True Fullscreen + звук демки) -->
           <div id="focusModeBar" class="focus-mode-bar hidden">
             <span id="focusModeLabel" class="focus-mode-label">Крупный план</span>
+            <div id="focusScreenAudioWrap" class="focus-screen-audio hidden" title="Громкость звука демонстрации экрана">
+              <button id="focusScreenMuteBtn" class="focus-audio-btn" type="button" title="Вкл/выкл звук демки">🔊</button>
+              <input id="focusScreenVolRange" type="range" min="0" max="100" value="80" class="focus-vol-slider" />
+            </div>
+            <button id="nativeFullscreenBtn" class="btn btn-primary btn-xs focus-fs-btn" type="button" title="Развернуть на весь экран (ПК и телефон)">
+              ⛶ Весь экран
+            </button>
             <button id="exitFocusBtn" class="btn btn-secondary btn-xs focus-exit-btn" type="button">
-              ✕ Вернуться к сетке
+              ✕ К сетке
             </button>
           </div>
 

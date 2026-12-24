@@ -1,0 +1,352 @@
+/* ==========================================================================
+   MAFIA EVENING LOUNGE — Современный стеклянный редизайн (Glassmorphism)
+   --------------------------------------------------------------------------
+   ОТКАТ К КЛАССИЧЕСКОМУ ДИЗАЙНУ:
+   1. Мгновенно в интерфейсе: кнопка «✨ Стиль» в верхней панели переключает
+      Модерн ↔ Классика без перезагрузки.
+   2. В коде: удалите тег <link id="modernThemeLink" href="/theme-lounge.css">
+      из public/index.html (бэкап классики лежит в public/styles.classic.backup.css).
+   ========================================================================== */
+
+:root {
+  --bg-main: #060811;
+  --bg-panel: rgba(15, 19, 32, 0.74);
+  --bg-dock: rgba(11, 14, 24, 0.86);
+  --border: rgba(255, 255, 255, 0.095);
+  --accent: #e11d48;
+  --accent-hover: #be123c;
+  --discord-green: #22c55e;
+  --discord-red: #ef4444;
+  --lounge-indigo: #6366f1;
+  --lounge-amber: #f59e0b;
+}
+
+body {
+  background:
+    radial-gradient(1200px 620px at 14% -8%, rgba(225, 29, 72, 0.14), transparent 62%),
+    radial-gradient(960px 580px at 88% 108%, rgba(99, 102, 241, 0.14), transparent 64%),
+    radial-gradient(700px 420px at 50% 48%, rgba(15, 23, 42, 0.48), transparent 72%),
+    #060811;
+}
+
+/* Мягкий живой свет в фоне */
+.bg-glow-1 {
+  background: radial-gradient(circle, rgba(225, 29, 72, 0.32), transparent 68%);
+  animation: loungeFloat 18s ease-in-out infinite alternate;
+}
+
+.bg-glow-2 {
+  background: radial-gradient(circle, rgba(99, 102, 241, 0.28), transparent 68%);
+  animation: loungeFloat 22s ease-in-out infinite alternate-reverse;
+}
+
+@keyframes loungeFloat {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(28px, -22px, 0) scale(1.08); }
+}
+
+/* Стеклянный экран входа */
+.landing-card {
+  background: linear-gradient(160deg, rgba(20, 25, 42, 0.84), rgba(11, 14, 24, 0.9));
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 22px;
+  box-shadow:
+    0 28px 80px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(22px);
+}
+
+.brand-badge {
+  background: linear-gradient(135deg, rgba(225, 29, 72, 0.32), rgba(99, 102, 241, 0.28));
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 24px rgba(225, 29, 72, 0.25);
+}
+
+/* Верхняя стеклянная шапка */
+.top-bar.noir-top-bar {
+  background: linear-gradient(180deg, rgba(14, 18, 30, 0.88), rgba(10, 13, 23, 0.78));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 6px 26px rgba(0, 0, 0, 0.35);
+}
+
+.noir-header-title {
+  background: linear-gradient(90deg, #fff 0%, #fda4af 52%, #e2e8f0 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  letter-spacing: 0.24em;
+  filter: drop-shadow(0 2px 14px rgba(225, 29, 72, 0.35));
+}
+
+.room-pill {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 10px;
+}
+
+/* Баннер ведущего */
+.bot-banner {
+  background: linear-gradient(90deg, rgba(225, 29, 72, 0.14), rgba(15, 19, 32, 0.84) 36%, rgba(99, 102, 241, 0.14));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(14px);
+}
+
+.phase-badge {
+  background: linear-gradient(135deg, rgba(225, 29, 72, 0.34), rgba(159, 18, 57, 0.45));
+  border: 1px solid rgba(253, 164, 175, 0.35);
+  box-shadow: 0 2px 12px rgba(225, 29, 72, 0.22);
+}
+
+/* Сцена и карточки игроков */
+.stage-viewport {
+  background:
+    radial-gradient(900px 520px at 50% 0%, rgba(99, 102, 241, 0.07), transparent 65%),
+    radial-gradient(800px 480px at 50% 100%, rgba(225, 29, 72, 0.06), transparent 65%),
+    #060810;
+}
+
+.discord-room[data-mood="night"] .stage-viewport {
+  background:
+    radial-gradient(900px 520px at 50% 20%, rgba(56, 189, 248, 0.1), transparent 65%),
+    #04060d;
+}
+
+.peer-card {
+  border-radius: 14px;
+  background: linear-gradient(155deg, rgba(24, 30, 48, 0.92) 0%, rgba(10, 13, 22, 0.96) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.peer-card:hover:not(.is-pinned):not(.is-eliminated):not(.is-night-hidden) {
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.58),
+    0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+/* Аккуратная мягкая подсветка говорящего игрока */
+.peer-card.is-speaking {
+  border-color: rgba(52, 211, 153, 0.9);
+  box-shadow:
+    0 0 0 2.5px rgba(34, 197, 94, 0.36),
+    0 0 30px rgba(34, 197, 94, 0.28),
+    inset 0 0 20px rgba(34, 197, 94, 0.08);
+}
+
+.peer-card.is-active-speaker {
+  border-color: rgba(251, 191, 36, 0.88);
+  box-shadow:
+    0 0 0 2.5px rgba(245, 158, 11, 0.34),
+    0 0 28px rgba(245, 158, 11, 0.24);
+}
+
+.peer-card.is-active-speaker.is-speaking {
+  border-color: #34d399;
+  box-shadow:
+    0 0 0 3px rgba(34, 197, 94, 0.44),
+    0 0 34px rgba(245, 158, 11, 0.3);
+}
+
+.peer-avatar-circle {
+  background: linear-gradient(135deg, #4f46e5 0%, #e11d48 100%);
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.55),
+    0 0 0 3px rgba(255, 255, 255, 0.1);
+}
+
+.peer-name-pill,
+.seat-corner-tag,
+.card-pill,
+.media-badge {
+  backdrop-filter: blur(10px);
+  background: rgba(8, 11, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+}
+
+.media-badge.is-muted {
+  background: rgba(225, 29, 72, 0.78);
+  border-color: rgba(253, 164, 175, 0.35);
+}
+
+.card-action-btn {
+  border-radius: 8px;
+  background: rgba(8, 11, 20, 0.76);
+  backdrop-filter: blur(8px);
+  transition: transform 0.14s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.card-action-btn:hover {
+  transform: scale(1.08);
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+/* Современная нижняя панель управления (Glass Dock) */
+.control-dock {
+  background: linear-gradient(180deg, rgba(13, 17, 29, 0.86), rgba(9, 12, 21, 0.95));
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 -10px 34px rgba(0, 0, 0, 0.45);
+  padding: 10px 16px;
+}
+
+.dock-split-btn {
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: transform 0.14s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.dock-split-btn:hover {
+  border-color: rgba(255, 255, 255, 0.22);
+  transform: translateY(-1px);
+}
+
+.dock-btn {
+  border-radius: 13px;
+  background: rgba(26, 32, 50, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  padding: 9px 14px;
+  transition: transform 0.14s ease, background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.dock-btn:hover:not(:disabled) {
+  background: rgba(38, 46, 70, 0.9);
+  transform: translateY(-1px);
+}
+
+.dock-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.97);
+}
+
+.dock-split-btn .dock-btn:hover:not(:disabled) {
+  transform: none;
+}
+
+.dock-caret-btn {
+  background: rgba(20, 25, 40, 0.85);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.dock-caret-btn:hover {
+  background: rgba(52, 62, 92, 0.88);
+}
+
+.dock-btn.is-active {
+  background: linear-gradient(135deg, rgba(22, 163, 74, 0.28), rgba(16, 185, 129, 0.2));
+  border-color: rgba(74, 222, 128, 0.55);
+  box-shadow: 0 0 18px rgba(34, 197, 94, 0.18);
+  color: #dcfce7;
+}
+
+.dock-btn.is-off {
+  background: linear-gradient(135deg, rgba(225, 29, 72, 0.24), rgba(185, 28, 28, 0.18));
+  border-color: rgba(251, 113, 133, 0.42);
+  color: #ffe4e6;
+}
+
+.dock-btn.is-screen-active {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.34), rgba(99, 102, 241, 0.26));
+  border-color: rgba(56, 189, 248, 0.68);
+  box-shadow: 0 0 20px rgba(14, 165, 233, 0.24);
+  color: #e0f2fe;
+}
+
+.dock-btn.is-leave {
+  background: linear-gradient(135deg, #e11d48, #b91c1c);
+  box-shadow: 0 6px 20px rgba(225, 29, 72, 0.35);
+}
+
+.dock-btn.is-leave:hover {
+  background: linear-gradient(135deg, #f43f5e, #dc2626);
+}
+
+/* Боковая панель чата и настроек хоста (Glass) */
+.chat-sidebar {
+  background: linear-gradient(180deg, rgba(13, 17, 29, 0.84), rgba(9, 12, 21, 0.92));
+  border-left: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(18px);
+}
+
+.invite-card,
+.host-card,
+.role-secret-card,
+.chat-box {
+  background: rgba(20, 25, 42, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Стеклянное окно настроек устройств и фонов */
+.device-popover {
+  background: linear-gradient(160deg, rgba(18, 23, 38, 0.92), rgba(11, 14, 24, 0.95));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 18px;
+  box-shadow: 0 26px 70px rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(22px);
+}
+
+/* Кнопки */
+.btn-primary {
+  background: linear-gradient(135deg, #e11d48, #be123c);
+  box-shadow: 0 6px 20px rgba(225, 29, 72, 0.3);
+  transition: transform 0.14s ease, filter 0.15s ease, box-shadow 0.16s ease;
+}
+
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+  box-shadow: 0 8px 24px rgba(225, 29, 72, 0.42);
+}
+
+.btn-secondary {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  transition: transform 0.14s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.22);
+  transform: translateY(-1px);
+}
+
+/* Красивый тонкий скроллбар */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+/* Мобильная адаптация Glass Dock */
+@media (max-width: 960px) {
+  .control-dock {
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+  }
+
+  .peer-card {
+    border-radius: 11px;
+  }
+
+  .focus-mode-bar {
+    background: rgba(8, 11, 20, 0.92);
+    border-radius: 16px;
+    padding: 6px 10px;
+  }
+}
