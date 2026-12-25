@@ -15,6 +15,8 @@
 
   // Текущая активная сессия обработки
   let active = false;
+  let sessionToken = 0;
+  let effectSeq = 0;
   let loopTimer = null;
   let rawVideoEl = null;
   let outCanvas = null;
@@ -34,12 +36,14 @@
   let currentMode = 'none';
   let currentImageEl = null;
   let currentImageUrl = '';
+  let currentLoadedImageUrl = '';
   let targetFps = 24;
   let maxOutputWidth = 1280;
   let lastVideoTime = -1;
   let lastTimestampMs = 0;
 
   const imageCache = new Map();
+  const MAX_IMAGE_CACHE = 8;
 
   function supportsCanvasFilter(ctx) {
     try {
@@ -56,17 +60,34 @@
 
   function loadImage(url) {
     if (!url) return Promise.resolve(null);
-    if (imageCache.has(url)) {
+    const isDataUrl = url.startsWith('data:');
+    if (isDataUrl) {
+      if (
+        url === currentLoadedImageUrl &&
+        currentImageEl &&
+        currentImageEl.complete &&
+        currentImageEl.naturalWidth > 0 &&
+        currentImageEl.src === url
+      ) {
+        return Promise.resolve(currentImageEl);
+      }
+    } else if (imageCache.has(url)) {
       const cached = imageCache.get(url);
       if (cached.complete && cached.naturalWidth > 0) return Promise.resolve(cached);
     }
     return new Promise((resolve) => {
       const img = new Image();
-      if (!url.startsWith('data:')) {
+      if (!isDataUrl) {
         img.crossOrigin = 'anonymous';
       }
       img.onload = () => {
-        imageCache.set(url, img);
+        if (!isDataUrl) {
+          if (imageCache.size >= MAX_IMAGE_CACHE) {
+            const oldestKey = imageCache.keys().next().value;
+            if (oldestKey !== undefined) imageCache.delete(oldestKey);
+          }
+          imageCache.set(url, img);
+        }
         resolve(img);
       };
       img.onerror = () => resolve(null);
@@ -177,27 +198,33 @@
       bgCanvas = document.createElement('canvas');
       bgCtx = bgCanvas.getContext('2d', { alpha: false });
     }
-    if (bgCanvas.width !== w || bgCanvas.height !== h) {
-      bgCanvas.width = w;
-      bgCanvas.height = h;
-    }
 
     if (canvasFilterSupported === null) {
       canvasFilterSupported = supportsCanvasFilter(bgCtx);
     }
 
     if (canvasFilterSupported) {
-      // Рисуем блюр в отдельном bgCanvas, чтобы outCtx.filter НИКОГДА не затрагивал лицо человека!
+      // Рисуем блюр в отдельном bgCanvas в половинном разрешении (4x быстрее на CPU/GPU при том же качестве размытия)
+      const bw = Math.max(160, Math.round(w * 0.5));
+      const bh = Math.max(90, Math.round(h * 0.5));
+      if (bgCanvas.width !== bw || bgCanvas.height !== bh) {
+        bgCanvas.width = bw;
+        bgCanvas.height = bh;
+      }
       bgCtx.filter = 'none';
-      bgCtx.drawImage(video, 0, 0, w, h);
+      bgCtx.drawImage(video, 0, 0, bw, bh);
       bgCtx.save();
-      bgCtx.filter = strong ? 'blur(20px)' : 'blur(10px)';
-      bgCtx.drawImage(video, 0, 0, w, h);
+      bgCtx.filter = strong ? 'blur(10px)' : 'blur(5px)';
+      bgCtx.drawImage(video, 0, 0, bw, bh);
       bgCtx.filter = 'none';
       bgCtx.restore();
 
+      ctx.save();
       ctx.filter = 'none';
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'medium';
       ctx.drawImage(bgCanvas, 0, 0, w, h);
+      ctx.restore();
       return;
     }
 
@@ -224,8 +251,18 @@
   }
 
   function renderFrame() {
+    loopTimer = null;
     if (!active || !rawVideoEl || !outCanvas || !outCtx) return;
 
+    // Если исходный трек камеры завершился извне — останавливаем цикл, чтобы не крутить CPU впустую
+    const srcStream = rawVideoEl.srcObject;
+    const srcTracks = srcStream && typeof srcStream.getVideoTracks === 'function' ? srcStream.getVideoTracks() : null;
+    if (!srcTracks || srcTracks.length === 0 || srcTracks[0].readyState === 'ended') {
+      stop();
+      return;
+    }
+
+    const frameStart = performance.now();
     const vw = rawVideoEl.videoWidth;
     const vh = rawVideoEl.videoHeight;
     if (rawVideoEl.readyState >= 2 && vw > 0 && vh > 0) {
@@ -333,7 +370,14 @@
       }
     }
 
-    const delay = document.hidden ? 120 : Math.max(28, Math.round(1000 / targetFps));
+    if (!active) return;
+    const workMs = performance.now() - frameStart;
+    const targetInterval = Math.round(1000 / targetFps);
+    // Адаптивная пауза: гарантируем главному потоку передышку при нагрузке (8–12+ игроков)
+    const delay = document.hidden
+      ? 150
+      : Math.max(16, Math.round(workMs * 0.5), targetInterval - Math.round(workMs));
+    if (loopTimer) clearTimeout(loopTimer);
     loopTimer = setTimeout(renderFrame, delay);
   }
 
@@ -346,44 +390,74 @@
     }
   }
 
-  function stop() {
+  function stopProcessingOnly() {
     active = false;
     if (loopTimer) {
       clearTimeout(loopTimer);
       loopTimer = null;
     }
+    if (processedStream) {
+      try {
+        for (const t of processedStream.getTracks()) {
+          try { t.stop(); } catch {}
+        }
+      } catch {}
+      processedStream = null;
+    }
     if (processedTrack) {
       try { processedTrack.stop(); } catch {}
       processedTrack = null;
     }
-    processedStream = null;
     if (rawVideoEl) {
       rawVideoEl.pause();
       rawVideoEl.srcObject = null;
     }
     if (outCtx && outCanvas) {
       outCtx.filter = 'none';
-      outCtx.clearRect(0, 0, outCanvas.width, outCanvas.height);
+      outCanvas.width = 1;
+      outCanvas.height = 1;
     }
     if (bgCtx && bgCanvas) {
       bgCtx.filter = 'none';
-      bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+      bgCanvas.width = 1;
+      bgCanvas.height = 1;
     }
     if (fgCtx && fgCanvas) {
-      fgCtx.clearRect(0, 0, fgCanvas.width, fgCanvas.height);
+      fgCanvas.width = 1;
+      fgCanvas.height = 1;
+    }
+    if (blurCtx && blurCanvas) {
+      blurCanvas.width = 1;
+      blurCanvas.height = 1;
+    }
+    if (maskCtx && maskCanvas) {
+      maskCanvas.width = 1;
+      maskCanvas.height = 1;
     }
     lastVideoTime = -1;
     prevAlpha = null;
     maskImageData = null;
   }
 
+  function stop() {
+    sessionToken += 1;
+    effectSeq += 1;
+    stopProcessingOnly();
+  }
+
   async function setEffect({ mode = 'none', imageUrl = '', onStatus } = {}) {
+    const mySeq = ++effectSeq;
     currentMode = mode || 'none';
     currentImageUrl = imageUrl || '';
     if (currentMode !== 'none' && currentMode !== 'blur-soft' && currentMode !== 'blur-strong' && currentImageUrl) {
-      currentImageEl = await loadImage(currentImageUrl);
+      const targetUrl = currentImageUrl;
+      const img = await loadImage(targetUrl);
+      if (mySeq !== effectSeq) return;
+      currentImageEl = img;
+      currentLoadedImageUrl = img ? targetUrl : '';
     } else {
       currentImageEl = null;
+      currentLoadedImageUrl = '';
     }
     if (currentMode !== 'none') {
       await ensureSegmenter(onStatus);
@@ -398,10 +472,14 @@
       throw new Error('Камера не активна.');
     }
 
+    const myToken = ++sessionToken;
     targetFps = Math.max(12, Math.min(30, Number(fps) || 24));
     await setEffect({ mode, imageUrl, onStatus });
+    if (myToken !== sessionToken || rawTrack.readyState !== 'live') {
+      return { processedTrack: null, stream: null, cancelled: true };
+    }
 
-    stop();
+    stopProcessingOnly();
 
     if (!rawVideoEl) {
       rawVideoEl = document.createElement('video');
@@ -413,11 +491,19 @@
     }
     rawVideoEl.srcObject = new MediaStream([rawTrack]);
     await rawVideoEl.play().catch(() => {});
+    if (myToken !== sessionToken || rawTrack.readyState !== 'live') {
+      stopProcessingOnly();
+      return { processedTrack: null, stream: null, cancelled: true };
+    }
 
     // Дожидаемся первых размеров кадра (до 1.5 сек)
     const waitStart = Date.now();
     while ((rawVideoEl.videoWidth === 0 || rawVideoEl.readyState < 2) && Date.now() - waitStart < 1500) {
       await new Promise((r) => setTimeout(r, 35));
+      if (myToken !== sessionToken || rawTrack.readyState !== 'live') {
+        stopProcessingOnly();
+        return { processedTrack: null, stream: null, cancelled: true };
+      }
     }
 
     const w = Math.max(320, Math.min(maxOutputWidth, rawVideoEl.videoWidth || 640));
@@ -435,6 +521,11 @@
     outCanvas.height = h;
     fgCanvas.width = w;
     fgCanvas.height = h;
+
+    if (myToken !== sessionToken || rawTrack.readyState !== 'live') {
+      stopProcessingOnly();
+      return { processedTrack: null, stream: null, cancelled: true };
+    }
 
     active = true;
     renderFrame();
