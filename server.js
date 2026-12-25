@@ -192,8 +192,20 @@ function sendWsBinary(ws, buf) {
   }
 }
 
+function sendWsPreEncodedFrame(ws, frameBuf, maxBacklog = 256 * 1024) {
+  if (!ws || ws.destroyed || !ws.writable) return false;
+  // Защита от раздувания памяти на медленных сокетах при реле медиа
+  if (ws.writableLength > maxBacklog) return true;
+  try {
+    ws.write(frameBuf);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parseWsFrames(wsState, onFrame) {
-  while (wsState.buf.length >= 2) {
+  while (!wsState.socket.destroyed && wsState.buf.length >= 2) {
     const b0 = wsState.buf[0];
     const b1 = wsState.buf[1];
     const fin = (b0 & 0x80) !== 0;
@@ -228,7 +240,8 @@ function parseWsFrames(wsState, onFrame) {
       }
     }
 
-    wsState.buf = Buffer.from(wsState.buf.subarray(offset + maskLen + len));
+    const restOffset = offset + maskLen + len;
+    wsState.buf = restOffset >= wsState.buf.length ? Buffer.alloc(0) : Buffer.from(wsState.buf.subarray(restOffset));
 
     if (opcode >= 0x8) {
       onFrame(opcode, payload);
@@ -238,8 +251,14 @@ function parseWsFrames(wsState, onFrame) {
     if (opcode !== 0x0) {
       wsState.fragOpcode = opcode;
       wsState.fragChunks = [payload];
+      wsState.fragBytes = payload.length;
     } else {
       wsState.fragChunks.push(payload);
+      wsState.fragBytes = (wsState.fragBytes || 0) + payload.length;
+      if (wsState.fragBytes > 512 * 1024) {
+        wsState.socket.destroy();
+        return;
+      }
     }
 
     if (fin) {
@@ -247,6 +266,7 @@ function parseWsFrames(wsState, onFrame) {
       const finalOp = wsState.fragOpcode || 0x1;
       wsState.fragChunks = [];
       wsState.fragOpcode = 0;
+      wsState.fragBytes = 0;
       onFrame(finalOp, full);
     }
   }
@@ -311,6 +331,10 @@ function sendToPlayer(player, eventName, payload) {
   if (player.clients.size > 0) {
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const res of player.clients) {
+      if (res.destroyed || res.writableEnded) {
+        player.clients.delete(res);
+        continue;
+      }
       try {
         res.write(frame);
         delivered = true;
@@ -325,6 +349,9 @@ function sendToPlayer(player, eventName, payload) {
 function broadcastRoom(room, eventName = 'state', extraPayload = null) {
   if (eventName === 'state') {
     room.version += 1;
+    for (const p of room.players.values()) {
+      if (!p.isBot) p.lastBroadcastConnected = isPlayerConnected(p);
+    }
     for (const player of room.players.values()) {
       if (player.isBot) continue;
       sendToPlayer(player, 'state', getRoomPublicState(room, player.id));
@@ -392,6 +419,19 @@ function destroyRoom(room) {
   if (room.engine) {
     room.engine.clearTimer();
     room.engine.clearBotTimers();
+  }
+  for (const player of room.players.values()) {
+    for (const ws of player.wsClients) {
+      try { ws.end(); } catch {}
+      try { ws.destroy(); } catch {}
+    }
+    player.wsClients.clear();
+    for (const res of player.clients) {
+      try { res.end(); } catch {}
+    }
+    player.clients.clear();
+    if (player.relayListeners) player.relayListeners.clear();
+    if (Array.isArray(player.pendingSignals)) player.pendingSignals.length = 0;
   }
   rooms.delete(room.code);
 }
@@ -468,44 +508,69 @@ function deliverSignal(target, fromId, kind, data) {
   const delivered = sendToPlayer(target, 'signal', signalPayload);
   if (!delivered) {
     if (!Array.isArray(target.pendingSignals)) target.pendingSignals = [];
-    target.pendingSignals.push(signalPayload);
+    target.pendingSignals.push({ payload: signalPayload, ts: Date.now() });
     if (target.pendingSignals.length > 120) {
       target.pendingSignals.shift();
     }
   }
 }
 
-function flushPendingSignals(player) {
+function flushPendingSignals(room, player) {
   if (!Array.isArray(player.pendingSignals) || player.pendingSignals.length === 0) return;
+  const now = Date.now();
   const queued = player.pendingSignals.splice(0, player.pendingSignals.length);
-  for (const sig of queued) {
-    sendToPlayer(player, 'signal', sig);
+  for (const entry of queued) {
+    if (!entry || !entry.payload) continue;
+    // Не проигрываем устаревшие (>20с) WebRTC-сигналы или сигналы от уже вышедших игроков
+    if (now - entry.ts > 20_000) continue;
+    if (room && !room.players.has(entry.payload.fromId)) continue;
+    sendToPlayer(player, 'signal', entry.payload);
   }
 }
 
-// Cleanup stale disconnected players & empty rooms periodically
+// Cleanup stale disconnected players, stale queued signals & empty rooms periodically
 setInterval(() => {
   const now = Date.now();
   for (const room of Array.from(rooms.values())) {
+    let connStatusChanged = false;
     for (const player of Array.from(room.players.values())) {
       if (player.isBot) continue;
+      if (Array.isArray(player.pendingSignals) && player.pendingSignals.length > 0) {
+        player.pendingSignals = player.pendingSignals.filter(
+          (entry) => entry && entry.payload && now - entry.ts <= 20_000 && room.players.has(entry.payload.fromId)
+        );
+      }
       if (player.wsClients.size === 0 && player.clients.size === 0 && now - player.lastSeen > 5 * 60 * 1000) {
         removePlayerFromRoom(room, player.id, 'отключился по таймауту');
+        continue;
+      }
+      const connNow = isPlayerConnected(player);
+      if (connNow !== Boolean(player.lastBroadcastConnected)) {
+        connStatusChanged = true;
       }
     }
     if (!rooms.has(room.code)) continue;
     if (room.players.size === 0 || now - room.lastActivity > 6 * 60 * 60 * 1000) {
       destroyRoom(room);
+      continue;
+    }
+    if (connStatusChanged) {
+      broadcastRoom(room);
     }
   }
-}, 20_000).unref();
+}, 5_000).unref();
 
 // Heartbeat for SSE & WebSocket connections so proxies/tunnels keep streams alive
 setInterval(() => {
+  const now = Date.now();
   for (const room of rooms.values()) {
     for (const player of room.players.values()) {
       if (player.isBot) continue;
       for (const res of player.clients) {
+        if (res.destroyed || res.writableEnded) {
+          player.clients.delete(res);
+          continue;
+        }
         try {
           res.write(': ping\n\n');
         } catch {
@@ -513,14 +578,21 @@ setInterval(() => {
         }
       }
       for (const ws of player.wsClients) {
-        if (ws.destroyed || !ws.writable) {
+        if (ws.destroyed || !ws.writable || (ws._lastAlive && now - ws._lastAlive > 45_000)) {
           player.wsClients.delete(ws);
+          try { ws.destroy(); } catch {}
+          if (player.wsClients.size === 0) {
+            clearRelaySubscriptionsFrom(room, player.id);
+          }
           continue;
         }
         try {
           ws.write(encodeWsFrame(0x9, Buffer.alloc(0)));
         } catch {
           player.wsClients.delete(ws);
+          if (player.wsClients.size === 0) {
+            clearRelaySubscriptionsFrom(room, player.id);
+          }
         }
       }
     }
@@ -615,7 +687,7 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // GET /api/tts/:id.mp3 — cached Russian host voice clip
+  // GET /api/tts/:id.mp3 — cached Russian host voice clip (с поддержкой Range для iOS Safari)
   const ttsMatch = pathname.match(/^\/api\/tts\/([a-f0-9]{8,32})\.mp3$/);
   if (req.method === 'GET' && ttsMatch) {
     const entry = ttsService.getById(ttsMatch[1]);
@@ -624,12 +696,43 @@ const server = http.createServer(async (req, res) => {
       res.end('Not found');
       return;
     }
+    const buf = entry.buffer;
+    const total = buf.length;
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+      if (m) {
+        let start = m[1] ? Number(m[1]) : 0;
+        let end = m[2] ? Number(m[2]) : total - 1;
+        if (!m[1] && m[2]) {
+          start = Math.max(0, total - Number(m[2]));
+          end = total - 1;
+        }
+        if (Number.isFinite(start) && Number.isFinite(end) && start <= end && start < total) {
+          end = Math.min(end, total - 1);
+          const chunk = buf.subarray(start, end + 1);
+          res.writeHead(206, {
+            'Content-Type': 'audio/mpeg',
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': chunk.length,
+            'Cache-Control': 'public, max-age=86400',
+          });
+          res.end(chunk);
+          return;
+        }
+        res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+        res.end();
+        return;
+      }
+    }
     res.writeHead(200, {
       'Content-Type': 'audio/mpeg',
-      'Content-Length': entry.buffer.length,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': total,
       'Cache-Control': 'public, max-age=86400',
     });
-    res.end(entry.buffer);
+    res.end(buf);
     return;
   }
 
@@ -704,6 +807,9 @@ const server = http.createServer(async (req, res) => {
         ready: true,
         micOn: false,
         camOn: false,
+        screenOn: false,
+        screenAudioOn: false,
+        lastBroadcastConnected: true,
         pendingSignals: [],
         relayListeners: new Set(),
         joinedAt: Date.now(),
@@ -765,7 +871,19 @@ const server = http.createServer(async (req, res) => {
         if (body.playerId && body.token) {
           const existing = findPlayerAuthorized(room, body.playerId, body.token);
           if (existing) {
+            const wasBroadcastConnected = Boolean(existing.lastBroadcastConnected);
+            const hadStaleMedia = Boolean(
+              existing.micOn || existing.camOn || existing.screenOn || existing.screenAudioOn
+            );
+            // После перезагрузки вкладки (F5) старые медиапотоки закрыты — сбрасываем зависшие флаги
+            existing.micOn = false;
+            existing.camOn = false;
+            existing.screenOn = false;
+            existing.screenAudioOn = false;
             existing.lastSeen = Date.now();
+            if (!wasBroadcastConnected || hadStaleMedia) {
+              broadcastRoom(room);
+            }
             return sendJson(res, 200, {
               code,
               playerId: existing.id,
@@ -806,6 +924,9 @@ const server = http.createServer(async (req, res) => {
           ready: false,
           micOn: false,
           camOn: false,
+          screenOn: false,
+          screenAudioOn: false,
+          lastBroadcastConnected: true,
           pendingSignals: [],
           relayListeners: new Set(),
           joinedAt: Date.now(),
@@ -854,13 +975,14 @@ const server = http.createServer(async (req, res) => {
       player.clients.add(res);
       player.lastSeen = Date.now();
       res.write(`event: state\ndata: ${JSON.stringify(getRoomPublicState(room, player.id))}\n\n`);
-      flushPendingSignals(player);
-      broadcastRoom(room);
+      flushPendingSignals(room, player);
+      if (!player.lastBroadcastConnected) {
+        broadcastRoom(room);
+      }
 
       req.on('close', () => {
         player.clients.delete(res);
         player.lastSeen = Date.now();
-        broadcastRoom(room);
       });
       return;
     }
@@ -959,7 +1081,6 @@ const server = http.createServer(async (req, res) => {
           // Лёгкий патч только иконки микрофона — без полной перерисовки сетки у всех игроков!
           room.version += 1;
           const patch = {
-            type: 'media-patch',
             version: room.version,
             playerId: player.id,
             micOn: Boolean(player.micOn),
@@ -969,12 +1090,7 @@ const server = http.createServer(async (req, res) => {
           };
           for (const target of room.players.values()) {
             if (target.isBot) continue;
-            for (const ws of target.wsClients) {
-              sendWsText(ws, patch);
-            }
-            for (const clientRes of target.clients) {
-              sendSse(clientRes, 'media-patch', patch);
-            }
+            sendToPlayer(target, 'media-patch', patch);
           }
         }
         return sendJson(res, 200, {
@@ -1262,34 +1378,59 @@ server.on('upgrade', (req, socket) => {
     .update(String(wsKey) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
     .digest('base64');
 
-  socket.setNoDelay(true);
-  socket.write(
-    [
-      'HTTP/1.1 101 Switching Protocols',
-      'Upgrade: websocket',
-      'Connection: Upgrade',
-      `Sec-WebSocket-Accept: ${accept}`,
-      '\r\n',
-    ].join('\r\n')
-  );
+  const wsState = {
+    socket,
+    buf: Buffer.alloc(0),
+    fragChunks: [],
+    fragOpcode: 0,
+    fragBytes: 0,
+  };
+
+  const cleanup = () => {
+    wsState.buf = Buffer.alloc(0);
+    wsState.fragChunks = [];
+    wsState.fragBytes = 0;
+    if (!player.wsClients.has(socket)) return;
+    player.wsClients.delete(socket);
+    player.lastSeen = Date.now();
+    if (player.wsClients.size === 0) {
+      clearRelaySubscriptionsFrom(room, player.id);
+    }
+  };
+
+  socket.on('close', cleanup);
+  socket.on('error', cleanup);
+
+  socket._lastAlive = Date.now();
+  try {
+    socket.setNoDelay(true);
+    socket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept}`,
+        '\r\n',
+      ].join('\r\n')
+    );
+  } catch {
+    try { socket.destroy(); } catch {}
+    return;
+  }
 
   player.wsClients.add(socket);
   player.lastSeen = Date.now();
   room.lastActivity = Date.now();
 
   sendWsText(socket, { type: 'state', version: room.version, room: getRoomPublicState(room, player.id) });
-  flushPendingSignals(player);
+  flushPendingSignals(room, player);
   notifyRelayDemand(player);
-  broadcastRoom(room);
-
-  const wsState = {
-    socket,
-    buf: Buffer.alloc(0),
-    fragChunks: [],
-    fragOpcode: 0,
-  };
+  if (!player.lastBroadcastConnected) {
+    broadcastRoom(room);
+  }
 
   socket.on('data', (chunk) => {
+    socket._lastAlive = Date.now();
     wsState.buf = wsState.buf.length === 0 ? chunk : Buffer.concat([wsState.buf, chunk]);
     parseWsFrames(wsState, (opcode, payload) => {
       if (opcode === 0x8) {
@@ -1373,31 +1514,22 @@ server.on('upgrade', (req, socket) => {
         idBuf.copy(outBuf, 2);
         payload.copy(outBuf, 2 + idBuf.length, 1);
 
+        // Кодируем WS-фрейм ОДИН раз для всех слушателей + backpressure drop для медленных сокетов
+        const wsFrame = encodeWsFrame(0x2, outBuf);
+        const maxBacklog = kind === 2 ? 128 * 1024 : 256 * 1024;
+
         for (const listenerId of player.relayListeners) {
           const listener = room.players.get(listenerId);
           if (!listener || listener.isBot || listener.wsClients.size === 0) continue;
           for (const targetWs of listener.wsClients) {
-            sendWsBinary(targetWs, outBuf);
+            if (!sendWsPreEncodedFrame(targetWs, wsFrame, maxBacklog)) {
+              listener.wsClients.delete(targetWs);
+            }
           }
         }
       }
     });
   });
-
-  const cleanup = () => {
-    if (!player.wsClients.has(socket)) return;
-    player.wsClients.delete(socket);
-    player.lastSeen = Date.now();
-    if (player.wsClients.size === 0) {
-      clearRelaySubscriptionsFrom(room, player.id);
-    }
-    if (rooms.has(room.code) && room.players.has(player.id)) {
-      broadcastRoom(room);
-    }
-  };
-
-  socket.on('close', cleanup);
-  socket.on('error', cleanup);
 });
 
 const onListening = () => {

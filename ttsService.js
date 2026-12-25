@@ -10,18 +10,41 @@ const SAMPLERATES = {
   0: [11025, 12000, 8000],  // MPEG-2.5
 };
 
+function stripMp3Tags(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16) return buf;
+  let start = 0;
+  let end = buf.length;
+  // Убираем ведущий ID3v2 (включая опциональный 10-байтовый футер)
+  if (end - start > 10 && buf[start] === 0x49 && buf[start + 1] === 0x44 && buf[start + 2] === 0x33) {
+    const hasFooter = (buf[start + 5] & 0x10) !== 0;
+    const id3Size =
+      ((buf[start + 6] & 0x7f) << 21) |
+      ((buf[start + 7] & 0x7f) << 14) |
+      ((buf[start + 8] & 0x7f) << 7) |
+      (buf[start + 9] & 0x7f);
+    const nextStart = start + 10 + id3Size + (hasFooter ? 10 : 0);
+    if (nextStart < end) start = nextStart;
+  }
+  // Убираем хвостовой ID3v1 (128 байт, начинающихся с "TAG")
+  if (end - start > 128 && buf[end - 128] === 0x54 && buf[end - 127] === 0x41 && buf[end - 126] === 0x47) {
+    end -= 128;
+  }
+  return end > start ? buf.subarray(start, end) : buf;
+}
+
 function computeMp3DurationMs(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 16) return 0;
 
   let offset = 0;
   // Пропускаем ID3v2 заголовок, если присутствует
   if (buf.length > 10 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
+    const hasFooter = (buf[5] & 0x10) !== 0;
     const id3Size =
       ((buf[6] & 0x7f) << 21) |
       ((buf[7] & 0x7f) << 14) |
       ((buf[8] & 0x7f) << 7) |
       (buf[9] & 0x7f);
-    offset = 10 + id3Size;
+    offset = 10 + id3Size + (hasFooter ? 10 : 0);
   }
 
   let totalMs = 0;
@@ -80,14 +103,73 @@ function estimateRussianSpeechDurationMs(text) {
   return Math.max(1300, Math.round(Math.max(byChars, byWords) + punctuationPauses * 280 + 350));
 }
 
+function splitLongUnit(unit, maxLen) {
+  const clean = String(unit || '').trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+
+  const pieces = [];
+  const clauses = clean.split(/(?<=[,;:\u2014\u2013])\s+/);
+  let cur = '';
+  const pushWordSplit = (str) => {
+    const words = str.split(/\s+/).filter(Boolean);
+    let wCur = '';
+    for (const w of words) {
+      if (w.length > maxLen) {
+        if (wCur) {
+          pieces.push(wCur);
+          wCur = '';
+        }
+        for (let i = 0; i < w.length; i += maxLen) {
+          pieces.push(w.slice(i, i + maxLen));
+        }
+      } else if (!wCur) {
+        wCur = w;
+      } else if ((wCur + ' ' + w).length <= maxLen) {
+        wCur += ' ' + w;
+      } else {
+        pieces.push(wCur);
+        wCur = w;
+      }
+    }
+    if (wCur) pieces.push(wCur);
+  };
+
+  for (const cl of clauses) {
+    if (cl.length > maxLen) {
+      if (cur) {
+        pieces.push(cur);
+        cur = '';
+      }
+      pushWordSplit(cl);
+    } else if (!cur) {
+      cur = cl;
+    } else if ((cur + ' ' + cl).length <= maxLen) {
+      cur += ' ' + cl;
+    } else {
+      pieces.push(cur);
+      cur = cl;
+    }
+  }
+  if (cur) pieces.push(cur);
+  return pieces;
+}
+
 function splitForTts(text, maxLen = 175) {
   const clean = String(text || '').trim();
+  if (!clean) return [];
   if (clean.length <= maxLen) return [clean];
   const sentences = clean.split(/(?<=[.!?])\s+/);
   const chunks = [];
   let cur = '';
   for (const s of sentences) {
-    if (!cur) {
+    if (s.length > maxLen) {
+      if (cur) {
+        chunks.push(cur);
+        cur = '';
+      }
+      chunks.push(...splitLongUnit(s, maxLen));
+    } else if (!cur) {
       cur = s;
     } else if ((cur + ' ' + s).length <= maxLen) {
       cur += ' ' + s;
@@ -141,7 +223,8 @@ async function synthesizeGoogleTts(text, timeoutMs = 3800) {
   const parts = splitForTts(text);
   const bufs = [];
   for (const part of parts) {
-    bufs.push(await fetchGoogleTtsChunk(part, timeoutMs));
+    const raw = await fetchGoogleTtsChunk(part, timeoutMs);
+    bufs.push(parts.length > 1 ? stripMp3Tags(raw) : raw);
   }
   return Buffer.concat(bufs);
 }

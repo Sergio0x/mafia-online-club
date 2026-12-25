@@ -119,7 +119,10 @@ class MafiaGameEngine {
     this.timerCallback = null;
     this.pendingCountdownMs = 0;
     this.pendingExpireCb = null;
+    this.pendingOnLeadInDone = null;
     this.pausedRemainingMs = null;
+    this.pausedDeferredSpeech = null;
+    this.nextNightStep = null;
 
     this.botTimers = new Set();
     this.speechSeq = 0;
@@ -134,6 +137,7 @@ class MafiaGameEngine {
 
   invalidateOps() {
     this.opSeq += 1;
+    this.pausedDeferredSpeech = null;
     this.clearTimer();
     this.clearBotTimers();
   }
@@ -147,6 +151,7 @@ class MafiaGameEngine {
     this.timerCallback = null;
     this.pendingCountdownMs = 0;
     this.pendingExpireCb = null;
+    this.pendingOnLeadInDone = null;
     this.pausedRemainingMs = null;
   }
 
@@ -197,6 +202,7 @@ class MafiaGameEngine {
     this.timerMode = 'leadin';
     this.pendingCountdownMs = fullDur;
     this.pendingExpireCb = onExpire;
+    this.pendingOnLeadInDone = onLeadInDone || null;
     this.timerCallback = () => {
       this.scheduleCountdown(fullDur, onExpire);
       this.broadcast(this.room);
@@ -261,6 +267,12 @@ class MafiaGameEngine {
       }))
       .then((ttsInfo) => {
         if (opId !== this.opSeq || !this.state.active) return;
+
+        // Если хост нажал паузу, пока шла сетевая загрузка TTS — откладываем запуск до снятия паузы
+        if (this.state.paused) {
+          this.pausedDeferredSpeech = { text, sound, afterSpeech };
+          return;
+        }
 
         const rawDur = Number(ttsInfo?.durationMs) || estimateRussianSpeechDurationMs(text);
         const audioUrl = ttsInfo?.audioUrl || null;
@@ -409,16 +421,24 @@ class MafiaGameEngine {
     }
 
     this.state.paused = false;
+    if (this.pausedDeferredSpeech) {
+      const deferred = this.pausedDeferredSpeech;
+      this.pausedDeferredSpeech = null;
+      this.broadcast(this.room);
+      this.sayAsync(deferred.text, deferred.sound, deferred.afterSpeech);
+      return { ok: true, paused: false };
+    }
     if (this.timerCallback && this.pausedRemainingMs !== null) {
       const cb = this.timerCallback;
       const rem = this.pausedRemainingMs;
       const mode = this.timerMode;
       const pendDur = this.pendingCountdownMs;
       const pendExp = this.pendingExpireCb;
+      const pendLeadDone = this.pendingOnLeadInDone;
       this.pausedRemainingMs = null;
 
       if (mode === 'leadin') {
-        this.scheduleAfterLeadIn(rem, pendDur, pendExp);
+        this.scheduleAfterLeadIn(rem, pendDur, pendExp, { onLeadInDone: pendLeadDone });
       } else if (mode === 'countdown') {
         this.scheduleCountdown(rem, cb);
       } else {
@@ -951,6 +971,7 @@ class MafiaGameEngine {
       if (this.state.speechIndex >= this.state.speechQueue.length) {
         if (this.checkWinCondition('Минута окончена', { enteringNight: true })) return;
         this.state.phase = 'NIGHT_TRANSITION';
+        this.nextNightStep = 'mafia';
         this.sayAsync('Минута окончена. Сейчас город засыпает', 'night', (leadInMs) => {
           this.broadcast(this.room);
           this.scheduleNoVisibleTimer(leadInMs + this.ms(1_800), () => this.startNightPhase());
@@ -1059,6 +1080,7 @@ class MafiaGameEngine {
     if (validNominees.length === 0) {
       if (this.checkWinCondition('Никто не выставлен', { enteringNight: true })) return;
       this.state.phase = 'NIGHT_TRANSITION';
+      this.nextNightStep = 'mafia';
       this.sayAsync('Минута окончена. Никто не выставлен. Город засыпает', 'night', (leadInMs) => {
         this.broadcast(this.room);
         this.scheduleNoVisibleTimer(leadInMs + this.ms(1_800), () => this.startNightPhase());
@@ -1090,7 +1112,18 @@ class MafiaGameEngine {
     this.invalidateOps();
     const speakerId = this.state.defenseQueue[this.state.defenseIndex];
     if (!speakerId) {
-      this.startVotingPhase(this.state.defenseQueue);
+      const aliveCandidates = this.state.defenseQueue.filter((id) => this.state.aliveIds.has(id));
+      if (aliveCandidates.length === 0) {
+        if (this.checkWinCondition('Кандидаты покинули игру', { enteringNight: true })) return;
+        this.startNightPhase();
+        return;
+      }
+      this.startVotingPhase(aliveCandidates);
+      return;
+    }
+    if (!this.state.aliveIds.has(speakerId)) {
+      this.state.defenseIndex += 1;
+      this.beginDefenseSpeaker(isFirst);
       return;
     }
     const seat = this.getPlayerSeat(speakerId);
@@ -1129,12 +1162,19 @@ class MafiaGameEngine {
     this.state.currentSpeakerId = null;
     this.state.defenseIndex += 1;
     if (this.state.defenseIndex >= this.state.defenseQueue.length) {
+      const aliveCandidates = this.state.defenseQueue.filter((id) => this.state.aliveIds.has(id));
+      this.state.defenseQueue = aliveCandidates;
+      if (aliveCandidates.length === 0) {
+        if (this.checkWinCondition('Кандидаты покинули игру', { enteringNight: true })) return;
+        this.startNightPhase();
+        return;
+      }
       this.state.phase = 'VOTING_ANNOUNCE';
-      const orderStr = this.state.defenseQueue.map((id) => this.getPlayerSeat(id)).join(', ');
+      const orderStr = aliveCandidates.map((id) => this.getPlayerSeat(id)).join(', ');
       this.sayAsync(`Время вышло. Будем голосовать в таком порядке: ${orderStr}`, 'phase', (leadInMs) => {
         this.broadcast(this.room);
         this.scheduleNoVisibleTimer(leadInMs + this.ms(1_400), () => {
-          this.startVotingPhase(this.state.defenseQueue);
+          this.startVotingPhase(aliveCandidates);
         });
       });
     } else {
@@ -1164,6 +1204,11 @@ class MafiaGameEngine {
     const candidateId = this.state.votingCandidates[this.state.votingIndex];
     if (!candidateId) {
       this.finalizeVoting();
+      return;
+    }
+    if (!this.state.aliveIds.has(candidateId)) {
+      this.state.votingIndex += 1;
+      this.beginVotingForCandidate();
       return;
     }
 
@@ -1267,9 +1312,25 @@ class MafiaGameEngine {
 
   finalizeVoting() {
     this.invalidateOps();
-    const candidates = this.state.votingCandidates;
+    const candidates = this.state.votingCandidates.filter((id) => this.state.aliveIds.has(id));
+    this.state.votingCandidates = candidates;
     const alive = this.getAlivePlayers();
     const autoVotedIds = new Set();
+
+    // Убираем голоса выбывших/покинувших игру и голоса в покинувших кандидатов
+    const aliveIdSet = this.state.aliveIds;
+    const candSet = new Set(candidates);
+    for (const [voterId, targetCid] of Object.entries(this.state.votesByVoter)) {
+      if (!aliveIdSet.has(voterId) || !candSet.has(targetCid)) {
+        delete this.state.votesByVoter[voterId];
+      }
+    }
+
+    if (candidates.length === 0) {
+      if (this.checkWinCondition('Никто не набрал голосов', { enteringNight: true })) return;
+      this.startNightPhase();
+      return;
+    }
 
     // Классическое каскадное правило:
     // - Не проголосовавший ни в кого игрок отдаёт свой единственный голос в ПОСЛЕДНЕГО кандидата.
@@ -1409,6 +1470,12 @@ class MafiaGameEngine {
       fullyMuted: false,
     };
 
+    // Если выгнанный игрок уже вышел из комнаты до начала своей прощальной речи — сразу завершаем без зависания
+    if (!this.room.players.has(playerId)) {
+      this.finishLastWord();
+      return;
+    }
+
     const phrase =
       reason === 'night'
         ? `Этой ночью был убит игрок номер ${seat}. Ваши 30 секунд на прощальную речь`
@@ -1465,6 +1532,7 @@ class MafiaGameEngine {
         this.scheduleNoVisibleTimer(leadInMs + this.ms(1_400), () => this.startDayCircle());
       } else {
         this.state.phase = 'NIGHT_TRANSITION';
+        this.nextNightStep = 'mafia';
         this.scheduleNoVisibleTimer(leadInMs + this.ms(1_200), () => {
           this.sayAsync('Город засыпает', 'night', (sleepLeadMs) => {
             this.broadcast(this.room);
@@ -1534,6 +1602,7 @@ class MafiaGameEngine {
     const hasSheriff = this.hasRoleInCurrentGame('sheriff');
     const hasDoctor = this.hasRoleInCurrentGame('doctor');
     this.state.phase = hasSheriff || hasDoctor ? 'NIGHT_TRANSITION' : 'NIGHT_END_PAUSE';
+    this.nextNightStep = hasSheriff ? 'sheriff' : hasDoctor ? 'doctor' : 'morning';
     this.sayAsync('Мафия сделала свой выбор. Мафия засыпает', 'phase', (leadInMs) => {
       this.broadcast(this.room);
       if (hasSheriff) {
@@ -1593,6 +1662,7 @@ class MafiaGameEngine {
     this.invalidateOps();
     const hasDoctor = this.hasRoleInCurrentGame('doctor');
     this.state.phase = hasDoctor ? 'NIGHT_TRANSITION' : 'NIGHT_END_PAUSE';
+    this.nextNightStep = hasDoctor ? 'doctor' : 'morning';
     this.sayAsync('Шериф сделал свой выбор. Шериф засыпает', 'phase', (leadInMs) => {
       this.broadcast(this.room);
       if (hasDoctor) {
@@ -1913,6 +1983,25 @@ class MafiaGameEngine {
     } else if (mode === 'hidden' && pendingCb) {
       pendingCb();
     } else if (ph === 'NIGHT_TRANSITION') {
+      if (this.nextNightStep === 'sheriff') this.startNightSheriff();
+      else if (this.nextNightStep === 'doctor') this.startNightDoctor();
+      else if (this.nextNightStep === 'morning') this.resolveMorning();
+      else this.startNightPhase();
+    } else if (ph === 'VOTING_RESULTS') {
+      const vb = this.state.lastVoteBreakdown;
+      if (vb && vb.outcome === 'eliminated') {
+        const leader = vb.candidates?.find((c) => c.isLeader);
+        if (leader) {
+          this.beginLastWord(leader.id, 'vote', 'night');
+          return { ok: true };
+        }
+      } else if (vb && vb.outcome === 'autocatastrophe') {
+        const leaders = (vb.candidates || []).filter((c) => c.isLeader).map((c) => c.id);
+        if (leaders.length >= 2) {
+          this.startDefenseSpeeches(leaders, true);
+          return { ok: true };
+        }
+      }
       this.startNightPhase();
     } else if (ph === 'NIGHT_END_PAUSE') {
       this.resolveMorning();
@@ -1949,6 +2038,14 @@ class MafiaGameEngine {
     const wasAlive = this.state.aliveIds.has(playerId);
     this.state.aliveIds.delete(playerId);
     this.state.roleAcceptedIds.delete(playerId);
+    this.state.nominatedIds = this.state.nominatedIds.filter((id) => id !== playerId);
+    this.state.passedVotersForCurrent.delete(playerId);
+    delete this.state.votesByVoter[playerId];
+    delete this.state.night.mafiaVotes[playerId];
+    for (const [mId, tId] of Object.entries(this.state.night.mafiaVotes)) {
+      if (tId === playerId) delete this.state.night.mafiaVotes[mId];
+    }
+
     if (wasAlive) {
       this.state.eliminatedInfo[playerId] = {
         reason: 'left',
@@ -1959,13 +2056,97 @@ class MafiaGameEngine {
 
     if (this.checkWinCondition()) return;
 
-    if (this.state.phase === 'ROLE_REVEAL') {
+    const ph = this.state.phase;
+
+    if (ph === 'ROLE_REVEAL') {
       this.checkAllRolesAccepted();
       return;
     }
 
+    // Если вышел текущий выступающий (включая DAY_NOMINATE_PROMPT и во время паузы) — не зависаем
     if (this.state.currentSpeakerId === playerId) {
-      this.handleEndSpeech(playerId);
+      this.state.paused = false;
+      this.invalidateOps();
+      if (ph === 'DAY_SPEECH') {
+        if (this.state.dayNumber === 1) this.onDaySpeechFinished();
+        else this.advanceAfterDaySpeaker();
+      } else if (ph === 'DAY_NOMINATE_PROMPT') {
+        this.advanceAfterDaySpeaker();
+      } else if (ph === 'DEFENSE_SPEECH') {
+        this.onDefenseSpeechFinished();
+      } else if (ph === 'LAST_WORD') {
+        this.finishLastWord();
+      }
+      return;
+    }
+
+    // Если игрок вышел во время ночной фазы (без жёсткого таймера) — не допускаем вечного зависания
+    if (ph === 'NIGHT_MAFIA') {
+      const livingMafia = this.getLivingRolePlayers((r) => isMafiaRole(r));
+      if (livingMafia.length === 0) {
+        this.finishNightMafia();
+        return;
+      }
+      const allVoted = livingMafia.every((m) => Boolean(this.state.night.mafiaVotes[m.id]));
+      const uniqueTargets = new Set(livingMafia.map((m) => this.state.night.mafiaVotes[m.id]).filter(Boolean));
+      if (allVoted && uniqueTargets.size === 1) {
+        this.state.night.mafiaTargetId = Array.from(uniqueTargets)[0];
+        this.finishNightMafia();
+        return;
+      }
+      if (!this.state.paused && !this.state.speakingLeadIn) {
+        this.triggerBotsForCurrentPhase();
+      }
+      return;
+    }
+
+    if (ph === 'NIGHT_SHERIFF') {
+      if (this.getLivingRolePlayers((r) => r === 'sheriff').length === 0) {
+        this.finishNightSheriff();
+      }
+      return;
+    }
+
+    if (ph === 'NIGHT_DOCTOR') {
+      if (this.getLivingRolePlayers((r) => r === 'doctor').length === 0) {
+        this.finishNightDoctor();
+      }
+      return;
+    }
+
+    // Если игрок вышел во время голосования (кандидат или последний неопределившийся избиратель)
+    if (ph === 'VOTING_CANDIDATE') {
+      const currentCandId = this.state.votingCandidates[this.state.votingIndex];
+      if (currentCandId === playerId) {
+        this.state.votingCandidates = this.state.votingCandidates.filter((id) => id !== playerId);
+        this.beginVotingForCandidate();
+        return;
+      }
+      const removedIdx = this.state.votingCandidates.indexOf(playerId);
+      if (removedIdx !== -1) {
+        this.state.votingCandidates.splice(removedIdx, 1);
+        if (removedIdx < this.state.votingIndex) {
+          this.state.votingIndex = Math.max(0, this.state.votingIndex - 1);
+        }
+      }
+      const activeCand = this.state.votingCandidates[this.state.votingIndex];
+      if (activeCand) {
+        const remainingUndecided = this.getAlivePlayers().filter(
+          (p) =>
+            p.id !== activeCand &&
+            !this.state.votesByVoter[p.id] &&
+            !this.state.passedVotersForCurrent.has(p.id)
+        );
+        if (remainingUndecided.length === 0 && !this.state.paused) {
+          this.invalidateOps();
+          this.state.speakingLeadIn = false;
+          this.broadcast(this.room);
+          this.scheduleNoVisibleTimer(this.ms(500), () => {
+            this.state.votingIndex += 1;
+            this.beginVotingForCandidate();
+          });
+        }
+      }
     }
   }
 
@@ -1997,6 +2178,7 @@ class MafiaGameEngine {
       this.isBotPlayer(st.currentSpeakerId)
     ) {
       const bot = this.room.players.get(st.currentSpeakerId);
+      if (!bot) return null;
       const canNominate = st.phase === 'DAY_SPEECH' && st.dayNumber >= 2 && !st.speakerNominated;
       return {
         action: 'bot_speech',
@@ -2013,6 +2195,7 @@ class MafiaGameEngine {
 
     if (st.phase === 'DAY_NOMINATE_PROMPT' && this.isBotPlayer(st.currentSpeakerId)) {
       const bot = this.room.players.get(st.currentSpeakerId);
+      if (!bot) return null;
       return {
         action: 'bot_nominate_prompt',
         botId: bot.id,
